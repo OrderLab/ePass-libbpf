@@ -7487,6 +7487,57 @@ static int epass_rec_cmp(const void *a, const void *b)
  * instructions: sort stably by the new offset and keep the first record
  * of each offset.
  */
+/* Facts about kfuncs for ePass, from the prototype in the BTF the call was
+ * resolved against (insn->off is the index in fd_array, 0 = vmlinux), as the
+ * kernel glue gives them: the verifier checks every argument against the
+ * prototype, so all `nargs` are required; a kfunc declared `void` leaves r0
+ * not initialised (ePass must not read it, e.g. in a phi copy at a shared
+ * `exit`). Without a prototype ePass must assume any of r1..r5 is an
+ * argument, and refuses a subprogram that may forward one to the call.
+ */
+static int epass_hook_kfunc(void *ctx, epass_s32 btf_id, epass_s16 fd_idx,
+			    struct epass_sig *sig)
+{
+	struct bpf_object *obj = ctx;
+	const struct btf *btf = NULL;
+	const struct btf_type *t;
+	int i;
+
+	if (!obj)
+		return 1;
+	if (fd_idx == 0) {
+		btf = obj->btf_vmlinux;
+	} else {
+		for (i = 0; i < obj->btf_module_cnt; i++) {
+			if (obj->btf_modules[i].fd_array_idx == fd_idx) {
+				btf = obj->btf_modules[i].btf;
+				break;
+			}
+		}
+	}
+	if (!btf)
+		return 1;
+	t = btf__type_by_id(btf, btf_id);
+	if (!t || !btf_is_func(t))
+		return 1;
+	t = btf__type_by_id(btf, t->type);
+	if (!t || !btf_is_func_proto(t) || btf_vlen(t) > 5)
+		return 1;
+	sig->nargs = btf_vlen(t);
+	sig->optional_from = btf_vlen(t);
+	if (t->type == 0) {
+		sig->ret = EPASS_RET_VOID;
+	} else {
+		const struct btf_type *r = btf__type_by_id(btf, t->type);
+
+		while (r && (btf_is_mod(r) || btf_is_typedef(r)))
+			r = btf__type_by_id(btf, r->type);
+		sig->ret = r && btf_is_ptr(r) ? EPASS_RET_PTR : EPASS_RET_SCALAR;
+	}
+	sig->reserved = 0;
+	return 0;
+}
+
 static int epass_remap_recs(const void *recs, __u32 cnt, __u32 rec_size,
 			    const struct epass_output *out, void **res, __u32 *res_cnt)
 {
@@ -7661,6 +7712,17 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	} else if (enable_epass && strcmp(enable_epass, "1") == 0) {
 		const char *gopt = getenv("LIBBPF_EPASS_GOPT");
 		const char *popt = getenv("LIBBPF_EPASS_POPT");
+		/* The BTF func_info records give the start (in slots) of every
+		 * subprogram, including one that nothing calls (an exception callback).
+		 */
+		__u32 *fstarts = NULL, nstarts = 0, fi;
+		if (load_attr.func_info && load_attr.func_info_cnt > 1 && load_attr.func_info_rec_size >= 4) {
+			fstarts = calloc(load_attr.func_info_cnt, sizeof(__u32));
+			if (fstarts) {
+				for (fi = 0; fi < load_attr.func_info_cnt; fi++)
+					memcpy(&fstarts[nstarts++], (const char *)load_attr.func_info + (size_t)fi * load_attr.func_info_rec_size, sizeof(__u32));
+			}
+		}
 		struct epass_input in = {
 			.insns = (const struct epass_insn *)insns,
 			.insn_cnt = insns_cnt,
@@ -7669,12 +7731,25 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 			.popt = popt,
 			.popt_len = popt ? strlen(popt) : 0,
 			.flags = EPASS_IN_REQUESTED,
+			.func_starts = fstarts,
+			.func_cnt = nstarts,
 		};
 		struct epass_output out;
 		int rc;
 
 		pr_info("Running ePass on program '%s'\n", prog->name);
-		rc = epass_compile(epass_default_host(), NULL, NULL, &in, &out);
+		{
+			struct epass_facts facts = {
+				.ctx = obj,
+				.prog_type = prog->type,
+				.isa = 0,
+				.flags = EPASS_FACTS_UNKNOWN_CALLS,
+				.helper = NULL,
+				.kfunc = epass_hook_kfunc,
+			};
+			rc = epass_compile(epass_default_host(), &facts, NULL, &in, &out);
+		}
+		free(fstarts);
 		if (out.log && out.log[0]) {
 			if (rc == 0)
 				pr_debug("ePass log for '%s':\n%s", prog->name, out.log);
