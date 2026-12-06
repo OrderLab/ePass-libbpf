@@ -7585,6 +7585,58 @@ static int epass_remap_recs(const void *recs, __u32 cnt, __u32 rec_size,
 }
 
 
+/* LIBBPF_EPASS_POPT_<program name> overrides LIBBPF_EPASS_POPT for that
+ * program: every program of an object can carry its own directives (repair or
+ * search results are keyed by slots of one program).
+ */
+static const char *epass_popt_for(const struct bpf_program *prog)
+{
+	char name[160];
+	const char *v;
+
+	snprintf(name, sizeof(name), "LIBBPF_EPASS_POPT_%s", prog->name);
+	v = getenv(name);
+	return v ? v : getenv("LIBBPF_EPASS_POPT");
+}
+
+/* LIBBPF_EPASS_DUMP_DIR=<dir>: write what ePass was given and what it returned
+ * as <dir>/<object>__<program>.in.bin, .out.bin (struct bpf_insn arrays) and
+ * .offsets (u32 per original slot), for replaying a load outside the loader.
+ */
+static void epass_dump(const struct bpf_object *obj, const struct bpf_program *prog,
+		       const struct bpf_insn *insns, int insns_cnt, int rc,
+		       const struct epass_output *out)
+{
+	const char *dd = getenv("LIBBPF_EPASS_DUMP_DIR");
+	const char *base;
+	char path[512];
+	FILE *fp;
+
+	if (!dd)
+		return;
+	base = strrchr(obj->path, '/') ? strrchr(obj->path, '/') + 1 : obj->path;
+	snprintf(path, sizeof(path), "%s/%s__%s.in.bin", dd, base, prog->name);
+	fp = fopen(path, "wb");
+	if (fp) {
+		fwrite(insns, sizeof(struct bpf_insn), insns_cnt, fp);
+		fclose(fp);
+	}
+	if (rc != 0)
+		return;
+	snprintf(path, sizeof(path), "%s/%s__%s.out.bin", dd, base, prog->name);
+	fp = fopen(path, "wb");
+	if (fp) {
+		fwrite(out->insns, sizeof(struct bpf_insn), out->insn_cnt, fp);
+		fclose(fp);
+	}
+	snprintf(path, sizeof(path), "%s/%s__%s.offsets", dd, base, prog->name);
+	fp = fopen(path, "wb");
+	if (fp) {
+		fwrite(out->offsets, 4, out->offsets_cnt, fp);
+		fclose(fp);
+	}
+}
+
 static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog,
 				struct bpf_insn *insns, int insns_cnt,
 				const char *license, __u32 kern_version, int *prog_fd)
@@ -7706,12 +7758,12 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		 */
 		load_attr.prog_flags |= BPF_F_EPASS;
 		load_attr.epass_gopt = getenv("LIBBPF_EPASS_GOPT");
-		load_attr.epass_popt = getenv("LIBBPF_EPASS_POPT");
+		load_attr.epass_popt = epass_popt_for(prog);
 		pr_info("prog '%s': requesting in-kernel ePass\n", prog->name);
 		is_original = true;
 	} else if (enable_epass && strcmp(enable_epass, "1") == 0) {
 		const char *gopt = getenv("LIBBPF_EPASS_GOPT");
-		const char *popt = getenv("LIBBPF_EPASS_POPT");
+		const char *popt = epass_popt_for(prog);
 		/* The BTF func_info records give the start (in slots) of every
 		 * subprogram, including one that nothing calls (an exception callback).
 		 */
@@ -7750,6 +7802,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 			rc = epass_compile(epass_default_host(), &facts, NULL, &in, &out);
 		}
 		free(fstarts);
+		epass_dump(obj, prog, insns, insns_cnt, rc, &out);
 		if (out.log && out.log[0]) {
 			if (rc == 0)
 				pr_debug("ePass log for '%s':\n%s", prog->name, out.log);
