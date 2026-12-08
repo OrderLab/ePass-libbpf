@@ -8591,7 +8591,35 @@ static const char *epass_popt_for(const struct bpf_program *prog)
 
 	snprintf(name, sizeof(name), "LIBBPF_EPASS_POPT_%s", prog->name);
 	v = getenv(name);
-	return v ? v : getenv("LIBBPF_EPASS_POPT");
+	v = v ? v : getenv("LIBBPF_EPASS_POPT");
+	/* LIBBPF_EPASS_BUDGET=<limit>: append the execution budget with a
+	 * counter shared by every program this process loads (tail calls
+	 * included): one per-CPU array map (key u32, value u64, 1 entry),
+	 * created on first use, or reused from LIBBPF_EPASS_BUDGET_PIN=<path>
+	 * (pinned there if absent). The return value of a stopped program is
+	 * the gopt throw_ret (default 0), which some program types refuse.
+	 */
+	const char *lim = getenv("LIBBPF_EPASS_BUDGET");
+	static int budget_fd = -1;
+	static char buf[4200];
+	/* struct_ops programs may lack bpf_map_lookup_elem */
+	if (!lim || !*lim || prog->type == BPF_PROG_TYPE_STRUCT_OPS)
+		return v;
+	if (budget_fd < 0) {
+		const char *pin = getenv("LIBBPF_EPASS_BUDGET_PIN");
+		budget_fd = pin ? bpf_obj_get(pin) : -1;
+		if (budget_fd < 0) {
+			budget_fd = bpf_map_create(BPF_MAP_TYPE_PERCPU_ARRAY, "epass_budget", 4, 8, 1, NULL);
+			if (budget_fd >= 0 && pin && bpf_obj_pin(budget_fd, pin))
+				pr_warn("ePass budget: cannot pin the counter map at %s\n", pin);
+		}
+		if (budget_fd < 0) {
+			pr_warn("ePass budget: cannot create the counter map: %s\n", errstr(budget_fd));
+			return v;
+		}
+	}
+	snprintf(buf, sizeof(buf), "%s%sinsn_budget(limit=%s,fd=%d)", v ? v : "", v && *v ? "," : "", lim, budget_fd);
+	return buf;
 }
 
 struct epass_sb {
