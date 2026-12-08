@@ -8636,7 +8636,7 @@ static void epass_asan_opt(struct epass_sb *sb, const struct bpf_object *obj,
 		return;
 	}
 	/* lim: the shadow covers arena offsets [0, lim); palloc/pfree: the ids
-	 * the arena kfunc calls carry; glob: bytes of globals at offset 0
+	 * the arena kfunc calls carry; glob: end offset of the globals
 	 */
 	epass_sb_add(sb, "heap_asan(sh=%llu,hdr=%llu,ulo=%llu,lim=%llu,uhi=%llu,palloc=%d,pfree=%d,glob=%zu",
 		     (unsigned long long)ea->sh, (unsigned long long)ea->ahdr, (unsigned long long)ea->ulo,
@@ -8665,8 +8665,9 @@ static void epass_asan_opt(struct epass_sb *sb, const struct bpf_object *obj,
 			continue;
 		epass_sb_add(sb, "%s@%u", n++ ? "," : ",skip=", prog->epass_funcs[i].start);
 	}
-	epass_sb_add(sb, ",rz=%u,q=%u,ncpu=%u,mode=%s,elide=%d)", ea->rz, ea->q, ea->ncpu,
-		     ea->asan_mode, ea->elide ? 1 : 0);
+	/* fd: only the arena's own map values are arena globals */
+	epass_sb_add(sb, ",rz=%u,q=%u,ncpu=%u,mode=%s,elide=%d,fd=%d)", ea->rz, ea->q, ea->ncpu,
+		     ea->asan_mode, ea->elide ? 1 : 0, obj->arena_map->fd);
 	free(skip);
 }
 
