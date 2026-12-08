@@ -233,12 +233,22 @@ alloc_zero_tailing_info(const void *orecord, __u32 cnt,
 	return info;
 }
 
+/* The ePass fields of BPF_PROG_LOAD sit where kernels with CONFIG_BPF_EPASS
+ * read them on every kernel version (Linux 6.12 ePass included, which does
+ * not implement the four fields in front of them).
+ */
+_Static_assert(offsetof(union bpf_attr, epass_gopt) == 168, "epass_gopt");
+_Static_assert(offsetof(union bpf_attr, epass_popt) == 176, "epass_popt");
+_Static_assert(offsetof(union bpf_attr, epass_gopt_len) == 184, "epass_gopt_len");
+_Static_assert(offsetof(union bpf_attr, epass_popt_len) == 188, "epass_popt_len");
+_Static_assert(offsetofend(union bpf_attr, epass_popt_len) == 192, "epass attributes");
+
 int bpf_prog_load(enum bpf_prog_type prog_type,
 		  const char *prog_name, const char *license,
 		  const struct bpf_insn *insns, size_t insn_cnt,
 		  struct bpf_prog_load_opts *opts)
 {
-	const size_t attr_sz = offsetofend(union bpf_attr, epass_ir_len);
+	const size_t attr_sz = offsetofend(union bpf_attr, epass_popt_len);
 	void *finfo = NULL, *linfo = NULL;
 	const char *func_info, *line_info;
 	__u32 log_size, log_level, attach_prog_fd, attach_btf_obj_fd;
@@ -316,7 +326,6 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 	{
 		const char *gopt = OPTS_GET(opts, epass_gopt, NULL);
 		const char *popt = OPTS_GET(opts, epass_popt, NULL);
-		const void *ir = OPTS_GET(opts, epass_ir, NULL);
 
 		if (gopt) {
 			attr.epass_gopt = ptr_to_u64(gopt);
@@ -325,13 +334,6 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 		if (popt) {
 			attr.epass_popt = ptr_to_u64(popt);
 			attr.epass_popt_len = strlen(popt);
-		}
-		if (ir) {
-			/* the kernel builds the instructions from the IR */
-			attr.epass_ir = ptr_to_u64(ir);
-			attr.epass_ir_len = OPTS_GET(opts, epass_ir_len, 0);
-			attr.insns = 0;
-			attr.insn_cnt = 0;
 		}
 	}
 

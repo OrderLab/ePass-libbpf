@@ -111,17 +111,15 @@ struct bpf_prog_load_opts {
 	/* if set, provides the length of fd_array */
 	__u32 fd_array_cnt;
 	/* ePass (kernels with CONFIG_BPF_EPASS): global and pass options
-	 * (NUL-terminated here), or an ePass IR blob submitted instead of
-	 * instructions (then insns/insn_cnt are ignored). BPF_F_EPASS in
-	 * prog_flags requests ePass without options.
+	 * (NUL-terminated here). BPF_F_EPASS in prog_flags requests ePass
+	 * without options. The kernel takes bytecode only: compile ePass IR
+	 * to bytecode in user space (epass_compile() of libepass) first.
 	 */
 	const char *epass_gopt;
 	const char *epass_popt;
-	const void *epass_ir;
-	__u32 epass_ir_len;
 	size_t :0;
 };
-#define bpf_prog_load_opts__last_field epass_ir_len
+#define bpf_prog_load_opts__last_field epass_popt
 
 LIBBPF_API int bpf_prog_load(enum bpf_prog_type prog_type,
 			     const char *prog_name, const char *license,

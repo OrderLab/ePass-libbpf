@@ -1674,20 +1674,16 @@ union bpf_attr {
 		 * verification.
 		 */
 		__s32		keyring_id;
-		/* ePass (CONFIG_BPF_EPASS): compiler passes run before the
-		 * verifier under the administrator policy
+		/* ePass (CONFIG_BPF_EPASS): compiler passes run on the program
+		 * before the verifier, under the administrator policy
 		 * (kernel.bpf_epass_policy). epass_gopt/epass_popt are the
-		 * global and pass option strings (not NUL-terminated). With
-		 * epass_ir_len, the program is an ePass binary IR blob at
-		 * epass_ir and insn_cnt must be 0. Pass options and IR need
-		 * CAP_BPF.
+		 * global and pass option strings (not NUL-terminated). Pass
+		 * options need CAP_BPF. The kernel takes bytecode only.
 		 */
 		__aligned_u64	epass_gopt;
 		__aligned_u64	epass_popt;
-		__aligned_u64	epass_ir;
 		__u32		epass_gopt_len;
 		__u32		epass_popt_len;
-		__u32		epass_ir_len;
 	};
 
 	struct { /* anonymous struct used by BPF_OBJ_* commands */

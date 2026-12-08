@@ -7754,7 +7754,8 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	if (enable_epass && strcmp(enable_epass, "1") == 0 &&
 	    epass_kernel && strcmp(epass_kernel, "1") == 0) {
 		/* Kernel mode: the kernel runs ePass under its policy
-		 * (CONFIG_BPF_EPASS) and remaps line_info itself.
+		 * (CONFIG_BPF_EPASS) on the bytecode and remaps func_info
+		 * and line_info itself.
 		 */
 		load_attr.prog_flags |= BPF_F_EPASS;
 		load_attr.epass_gopt = getenv("LIBBPF_EPASS_GOPT");
