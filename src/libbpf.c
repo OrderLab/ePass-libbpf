@@ -495,6 +495,15 @@ struct bpf_program {
 	__u32 line_info_rec_size;
 	__u32 line_info_cnt;
 	__u32 prog_flags;
+
+	/* ePass: verifier hints of this main program from the object's
+	 * .epass.hints section (as stored, with the place relocation gives
+	 * them), and the records the last load offered to the kernel
+	 */
+	struct epass_hint *epass_hints;
+	__u32 epass_hint_cnt;
+	struct bpf_hint_info *hint_info;
+	__u32 hint_info_cnt;
 };
 
 struct bpf_struct_ops {
@@ -667,6 +676,7 @@ struct elf_state {
 	int symbols_shndx;
 	bool has_st_ops;
 	int arena_data_shndx;
+	Elf_Data *epass_hints;
 };
 
 struct usdt_manager;
@@ -755,6 +765,282 @@ static Elf_Data *elf_sec_data(const struct bpf_object *obj, Elf_Scn *scn);
 static Elf64_Sym *elf_sym_by_idx(const struct bpf_object *obj, size_t idx);
 static Elf64_Rel *elf_rel_by_idx(Elf_Data *data, size_t idx);
 
+/* ePass: verifier hints carried in the object.
+ *
+ * Section .epass.hints (written by ePass's epass-tune; format in
+ * core-rs/epass-repair/src/hints.rs of the ePass repository): records of
+ * struct bpf_hint_info keyed by main program, function (its symbol name, the
+ * program's own name for its entry function) and instruction offset inside
+ * that function, plus the opcode and registers of the instruction found there
+ * when the record was made. All fields little-endian.
+ *
+ * Open: the records are attached to their main program; a malformed section
+ * is ignored with a warning. Relocation: a record is placed where its
+ * function lands in the main program, with the arithmetic of line info.
+ * Load: each record is checked against the instructions being loaded and
+ * sent in BPF_PROG_LOAD (hint_info); a load that fails with records is
+ * repeated once without them. LIBBPF_EPASS_HINTS=0 ignores the section.
+ */
+#define EPASS_HINTS_SEC		".epass.hints"
+#define EPASS_HINTS_MAGIC	0x54485045	/* "EPHT" */
+#define EPASS_HINTS_VERSION	1
+#define EPASS_HINTS_HDR_LEN	24
+#define EPASS_HINTS_REC_LEN	56
+
+struct epass_hint {
+	char *func;		/* function the instruction is in */
+	__u32 off;		/* instruction index inside the function */
+	__u8 code;		/* opcode found there when the record was made */
+	__u8 regs;		/* dst_reg | src_reg << 4 found there */
+	long placed;		/* index in the main program, -1 = not placed,
+				 * -2 = refused (warned about at relocation)
+				 */
+	struct bpf_hint_info info;
+};
+
+static bool epass_hints_disabled(void)
+{
+	const char *v = getenv("LIBBPF_EPASS_HINTS");
+
+	return v && strcmp(v, "0") == 0;
+}
+
+static void epass_hints_free(struct bpf_program *prog)
+{
+	__u32 i;
+
+	for (i = 0; i < prog->epass_hint_cnt; i++)
+		free(prog->epass_hints[i].func);
+	zfree(&prog->epass_hints);
+	prog->epass_hint_cnt = 0;
+}
+
+static __u16 epass_le16(const __u8 *p)
+{
+	return p[0] | (__u16)p[1] << 8;
+}
+
+static __u32 epass_le32(const __u8 *p)
+{
+	return p[0] | (__u32)p[1] << 8 | (__u32)p[2] << 16 | (__u32)p[3] << 24;
+}
+
+static __u64 epass_le64(const __u8 *p)
+{
+	return epass_le32(p) | (__u64)epass_le32(p + 4) << 32;
+}
+
+/* a NUL-terminated, non-empty name at @off of the string table, or NULL */
+static const char *epass_hints_str(const __u8 *strs, __u32 len, __u32 off)
+{
+	if (off >= len || !strs[off] || !memchr(strs + off, 0, len - off))
+		return NULL;
+	return (const char *)strs + off;
+}
+
+/* Why record @r is not one the kernel accepts, or NULL. */
+static const char *epass_hint_rec_bad(const __u8 *r, const __u8 *strs, __u32 str_len)
+{
+	__u8 kind = r[12], loc_kind = r[13];
+	__s16 loc = (__s16)epass_le16(r + 14);
+
+	if (!epass_hints_str(strs, str_len, epass_le32(r)) ||
+	    !epass_hints_str(strs, str_len, epass_le32(r + 4)))
+		return "bad name";
+	if (kind < BPF_HINT_GENERALIZE || kind > BPF_HINT_CONTRACT_POST)
+		return "unknown kind";
+	if (epass_le16(r + 18))
+		return "unknown flags";
+	if (loc_kind == BPF_HINT_LOC_REG ? (loc < 0 || loc > 10) :
+	    loc_kind == BPF_HINT_LOC_STACK ? (loc > -8 || loc < -512 || loc % 8) : true)
+		return "bad location";
+	if (epass_le64(r + 24) > epass_le64(r + 32) ||
+	    (__s64)epass_le64(r + 40) > (__s64)epass_le64(r + 48))
+		return "empty range";
+	return NULL;
+}
+
+static int bpf_object__init_epass_hints(struct bpf_object *obj)
+{
+	Elf_Data *data = obj->efile.epass_hints;
+	const __u8 *b, *strs, *r;
+	__u32 hdr_len, rec_size, cnt, str_off, str_len, i;
+	const char *why = NULL;
+	char whybuf[64];
+	size_t sz;
+
+	if (!data || !data->d_buf || !data->d_size)
+		return 0;
+	b = data->d_buf;
+	sz = data->d_size;
+	if (sz < EPASS_HINTS_HDR_LEN) {
+		why = "short header";
+		goto bad;
+	}
+	if (epass_le32(b) != EPASS_HINTS_MAGIC) {
+		why = "bad magic";
+		goto bad;
+	}
+	if (epass_le16(b + 4) != EPASS_HINTS_VERSION) {
+		why = "unsupported version";
+		goto bad;
+	}
+	hdr_len = epass_le16(b + 6);
+	rec_size = epass_le32(b + 8);
+	cnt = epass_le32(b + 12);
+	str_off = epass_le32(b + 16);
+	str_len = epass_le32(b + 20);
+	if (hdr_len < EPASS_HINTS_HDR_LEN || rec_size < EPASS_HINTS_REC_LEN || rec_size % 8 ||
+	    (__u64)cnt * rec_size + hdr_len > sz || (__u64)str_off + str_len > sz ||
+	    str_off < (__u64)cnt * rec_size + hdr_len || !str_len) {
+		why = "bad sizes";
+		goto bad;
+	}
+	strs = b + str_off;
+	if (strs[0] || strs[str_len - 1]) {
+		why = "bad string table";
+		goto bad;
+	}
+	/* a malformed record discards the whole section */
+	for (i = 0; i < cnt; i++) {
+		why = epass_hint_rec_bad(b + hdr_len + (size_t)i * rec_size, strs, str_len);
+		if (why) {
+			snprintf(whybuf, sizeof(whybuf), "record %u: %s", i, why);
+			why = whybuf;
+			goto bad;
+		}
+	}
+	for (i = 0; i < cnt; i++) {
+		const char *pname, *fname;
+		struct bpf_program *prog;
+		struct epass_hint *h;
+
+		r = b + hdr_len + (size_t)i * rec_size;
+		pname = (const char *)strs + epass_le32(r);
+		fname = (const char *)strs + epass_le32(r + 4);
+		prog = bpf_object__find_program_by_name(obj, pname);
+		if (!prog) {
+			pr_warn("elf: %s: no program '%s'; its verifier hint is ignored\n",
+				EPASS_HINTS_SEC, pname);
+			continue;
+		}
+		h = libbpf_reallocarray(prog->epass_hints, prog->epass_hint_cnt + 1, sizeof(*h));
+		if (!h)
+			return -ENOMEM;
+		prog->epass_hints = h;
+		h += prog->epass_hint_cnt;
+		memset(h, 0, sizeof(*h));
+		h->func = strdup(fname);
+		if (!h->func)
+			return -ENOMEM;
+		prog->epass_hint_cnt++;
+		h->off = epass_le32(r + 8);
+		h->code = r[16];
+		h->regs = r[17];
+		h->placed = -1;
+		h->info.kind = r[12];
+		h->info.loc_kind = r[13];
+		h->info.loc = (__s16)epass_le16(r + 14);
+		h->info.umin = epass_le64(r + 24);
+		h->info.umax = epass_le64(r + 32);
+		h->info.smin = (__s64)epass_le64(r + 40);
+		h->info.smax = (__s64)epass_le64(r + 48);
+	}
+	pr_debug("elf: %s: %u verifier hints\n", EPASS_HINTS_SEC, cnt);
+	return 0;
+bad:
+	pr_warn("elf: ignoring malformed %s section: %s\n", EPASS_HINTS_SEC, why);
+	return 0;
+}
+
+/* The hints of @main_prog that name a function of @prog get the place of their
+ * instruction in @main_prog: prog's code starts at prog->sub_insn_off (0 for
+ * the entry function), as for line info (adjust_prog_btf_ext_info()).
+ */
+static void reloc_prog_epass_hints(struct bpf_program *main_prog, const struct bpf_program *prog)
+{
+	size_t base = main_prog == prog ? 0 : prog->sub_insn_off;
+	__u32 i;
+
+	for (i = 0; i < main_prog->epass_hint_cnt; i++) {
+		struct epass_hint *h = &main_prog->epass_hints[i];
+
+		if (strcmp(h->func, prog->name))
+			continue;
+		if (h->placed != -1) {
+			/* two functions of that name in the program: either could be meant */
+			if (h->placed >= 0)
+				pr_warn("prog '%s': verifier hint at %s+%u: more than one function of that name; ignored\n",
+					main_prog->name, h->func, h->off);
+			h->placed = -2;
+			continue;
+		}
+		if (h->off >= prog->sec_insn_cnt) {
+			pr_warn("prog '%s': verifier hint at %s+%u lies past the end of %s (%zu instructions); ignored\n",
+				main_prog->name, h->func, h->off, prog->name, prog->sec_insn_cnt);
+			h->placed = -2;
+			continue;
+		}
+		h->placed = base + h->off;
+	}
+}
+
+/* The records to send with @insns (the program as relocated): every placed
+ * hint whose instruction is the one it was made for. Stored in
+ * prog->hint_info; returns their number.
+ */
+static __u32 epass_hints_for_load(struct bpf_program *prog, const struct bpf_insn *insns, size_t insns_cnt)
+{
+	struct bpf_hint_info *v;
+	__u32 i, n = 0;
+
+	zfree(&prog->hint_info);
+	prog->hint_info_cnt = 0;
+	if (!prog->epass_hint_cnt)
+		return 0;
+	v = calloc(prog->epass_hint_cnt, sizeof(*v));
+	if (!v)
+		return 0;
+	for (i = 0; i < prog->epass_hint_cnt; i++) {
+		const struct epass_hint *h = &prog->epass_hints[i];
+		const struct bpf_insn *x;
+
+		if (h->placed == -2)
+			continue;
+		if (h->placed < 0) {
+			pr_warn("prog '%s': verifier hint at %s+%u names no function of the program; ignored\n",
+				prog->name, h->func, h->off);
+			continue;
+		}
+		if ((size_t)h->placed >= insns_cnt ||
+		    (h->placed && insns[h->placed - 1].code == (BPF_LD | BPF_IMM | BPF_DW))) {
+			pr_warn("prog '%s': verifier hint at %s+%u (insn %ld) is not an instruction; ignored\n",
+				prog->name, h->func, h->off, h->placed);
+			continue;
+		}
+		x = &insns[h->placed];
+		if (x->code != h->code || (x->dst_reg | x->src_reg << 4) != h->regs) {
+			pr_warn("prog '%s': verifier hint at %s+%u (insn %ld) was made for opcode 0x%02x r%u r%u, found 0x%02x r%u r%u; ignored\n",
+				prog->name, h->func, h->off, h->placed, h->code, h->regs & 0xf, h->regs >> 4,
+				x->code, x->dst_reg, x->src_reg);
+			continue;
+		}
+		v[n] = h->info;
+		v[n].insn_off = h->placed;
+		pr_debug("prog '%s': verifier hint %u: %s+%u -> insn %ld, kind %u %s%d\n",
+			 prog->name, n, h->func, h->off, h->placed, h->info.kind,
+			 h->info.loc_kind == BPF_HINT_LOC_STACK ? "fp" : "r", h->info.loc);
+		n++;
+	}
+	if (!n) {
+		free(v);
+		return 0;
+	}
+	prog->hint_info = v;
+	prog->hint_info_cnt = n;
+	return n;
+}
+
 void bpf_program__unload(struct bpf_program *prog)
 {
 	if (!prog)
@@ -776,6 +1062,9 @@ static void bpf_program__exit(struct bpf_program *prog)
 	zfree(&prog->sec_name);
 	zfree(&prog->insns);
 	zfree(&prog->reloc_desc);
+	epass_hints_free(prog);
+	zfree(&prog->hint_info);
+	prog->hint_info_cnt = 0;
 
 	prog->nr_reloc = 0;
 	prog->insns_cnt = 0;
@@ -3924,6 +4213,10 @@ static int bpf_object__elf_collect(struct bpf_object *obj)
 			btf_ext_data = data;
 		} else if (sh->sh_type == SHT_SYMTAB) {
 			/* already processed during the first pass above */
+		} else if (strcmp(name, EPASS_HINTS_SEC) == 0) {
+			/* verifier hints, read once the programs are known */
+			if (sh->sh_type == SHT_PROGBITS && !epass_hints_disabled())
+				obj->efile.epass_hints = data;
 		} else if (sh->sh_type == SHT_PROGBITS && data->d_size > 0) {
 			if (sh->sh_flags & SHF_EXECINSTR) {
 				if (strcmp(name, ".text") == 0)
@@ -6419,6 +6712,7 @@ bpf_object__reloc_code(struct bpf_object *obj, struct bpf_program *main_prog,
 	err = reloc_prog_func_and_line_info(obj, main_prog, prog);
 	if (err)
 		return err;
+	reloc_prog_epass_hints(main_prog, prog);
 
 	for (insn_idx = 0; insn_idx < prog->sec_insn_cnt; insn_idx++) {
 		insn = &main_prog->insns[prog->sub_insn_off + insn_idx];
@@ -6612,6 +6906,8 @@ bpf_object__relocate_calls(struct bpf_object *obj, struct bpf_program *prog)
 
 		subprog->sub_insn_off = 0;
 	}
+	for (i = 0; i < prog->epass_hint_cnt; i++)
+		prog->epass_hints[i].placed = -1;
 
 	err = bpf_object__reloc_code(obj, prog, prog);
 	if (err)
@@ -7714,6 +8010,16 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		insns_cnt = prog->insns_cnt;
 	}
 
+	/* Verifier hints of the object's .epass.hints section, checked against the
+	 * program as relocated. They are sent with the original program only:
+	 * if the ePass hook below rewrites it in user space, they name registers
+	 * and instructions the rewritten program does not have. With in-kernel
+	 * ePass (LIBBPF_EPASS_KERNEL) they are sent and the kernel drops or
+	 * moves them if it rewrites the program.
+	 */
+	__u32 hint_cnt = epass_hints_for_load(prog, insns, insns_cnt);
+	bool hints_failed = false;
+
 	struct bpf_insn *backup_insns = malloc(insns_cnt * sizeof(struct bpf_insn));
 	if (!backup_insns) {
 		pr_warn("prog '%s': failed to allocate memory for backup insns\n", prog->name);
@@ -7837,6 +8143,9 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 			insns_cnt = prog->insns_cnt;
 			pr_info("prog '%s': ePass %zu -> %zu instructions\n", prog->name,
 				(size_t)in.insn_cnt, (size_t)insns_cnt);
+			if (hint_cnt)
+				pr_debug("prog '%s': ePass rewrote the program, its %u verifier hints are not sent\n",
+					 prog->name, hint_cnt);
 		} else {
 			if (rc < 0 || out.error)
 				pr_warn("prog '%s': ePass failed (%s), loading the original program\n",
@@ -7853,6 +8162,9 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	}
 
 	if (obj->gen_loader) {
+		if (hint_cnt)
+			pr_debug("prog '%s': loader program: %u verifier hints not sent\n",
+				 prog->name, hint_cnt);
 		bpf_gen__prog_load(obj->gen_loader, prog->type, prog->name,
 				   license, insns, insns_cnt, &load_attr,
 				   prog - obj->programs);
@@ -7891,9 +8203,21 @@ retry_load:
 	load_attr.log_buf = log_buf;
 	load_attr.log_size = log_buf_size;
 	load_attr.log_level = log_level;
+	if (hint_cnt && is_original && !hints_failed) {
+		load_attr.hint_info = prog->hint_info;
+		load_attr.hint_info_cnt = hint_cnt;
+		load_attr.hint_info_rec_size = sizeof(struct bpf_hint_info);
+	} else {
+		load_attr.hint_info = NULL;
+		load_attr.hint_info_cnt = 0;
+		load_attr.hint_info_rec_size = 0;
+	}
 
 	ret = bpf_prog_load(prog->type, prog_name, license, insns, insns_cnt, &load_attr);
 	if (ret >= 0) {
+		if (load_attr.hint_info_cnt)
+			pr_debug("prog '%s': loaded with %u verifier hints\n", prog->name,
+				 load_attr.hint_info_cnt);
 		if (log_level && own_log_buf) {
 			printf("prog '%s': -- BEGIN PROG LOAD LOG --\n%s-- END PROG LOAD LOG --\n",
 				 prog->name, log_buf);
@@ -7919,6 +8243,17 @@ retry_load:
 		*prog_fd = ret;
 		ret = 0;
 		goto out;
+	}
+
+	if (load_attr.hint_info_cnt) {
+		/* advice is optional: a kernel without the channel (-E2BIG), a
+		 * loader without CAP_BPF, or a record the verifier refuses must
+		 * not make a program fail that loads without the records
+		 */
+		pr_debug("prog '%s': load with %u verifier hints failed: %s; loading again without them\n",
+			 prog->name, load_attr.hint_info_cnt, errstr(errno));
+		hints_failed = true;
+		goto retry_load;
 	}
 
 	if (!is_original && autoreload){
@@ -8391,6 +8726,7 @@ static struct bpf_object *bpf_object_open(const char *path, const void *obj_buf,
 
 	err = bpf_object__elf_init(obj);
 	err = err ? : bpf_object__elf_collect(obj);
+	err = err ? : bpf_object__init_epass_hints(obj);
 	err = err ? : bpf_object__collect_externs(obj);
 	err = err ? : bpf_object_fixup_btf(obj);
 	err = err ? : bpf_object__init_maps(obj, opts);
@@ -9665,7 +10001,19 @@ int bpf_program__set_insns(struct bpf_program *prog,
 
 	prog->insns = insns;
 	prog->insns_cnt = new_insn_cnt;
+	/* verifier hints name instructions of the old program */
+	if (prog->epass_hint_cnt)
+		pr_debug("prog '%s': instructions replaced, its %u verifier hints are dropped\n",
+			 prog->name, prog->epass_hint_cnt);
+	epass_hints_free(prog);
 	return 0;
+}
+
+const struct bpf_hint_info *bpf_program__hint_info(const struct bpf_program *prog, __u32 *cnt)
+{
+	if (cnt)
+		*cnt = prog->hint_info_cnt;
+	return prog->hint_info_cnt ? prog->hint_info : NULL;
 }
 
 int bpf_program__fd(const struct bpf_program *prog)

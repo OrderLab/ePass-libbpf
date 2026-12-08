@@ -407,6 +407,22 @@ LIBBPF_API int bpf_program__set_insns(struct bpf_program *prog,
  */
 LIBBPF_API size_t bpf_program__insn_cnt(const struct bpf_program *prog);
 
+/**
+ * @brief **bpf_program__hint_info()** returns the verifier hint records
+ * (struct bpf_hint_info, kernels with CONFIG_BPF_HINTS) that libbpf placed
+ * for the last load of the program from the object's .epass.hints section,
+ * with insn_off in the program as loaded.
+ * @param prog BPF program
+ * @param cnt number of records, set if not NULL
+ * @return the records, or NULL if there are none
+ *
+ * They were sent with the original program; libbpf loads once more without
+ * them if that load fails, and does not send them with a program the ePass
+ * hook rewrote in user space. LIBBPF_EPASS_HINTS=0 ignores the section.
+ */
+struct bpf_hint_info;
+LIBBPF_API const struct bpf_hint_info *bpf_program__hint_info(const struct bpf_program *prog, __u32 *cnt);
+
 LIBBPF_API int bpf_program__fd(const struct bpf_program *prog);
 
 /**
