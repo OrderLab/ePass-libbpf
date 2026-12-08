@@ -9236,10 +9236,11 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 				.ctx = obj,
 				.prog_type = prog->type,
 				.isa = 0,
-				.flags = EPASS_FACTS_UNKNOWN_CALLS,
+				.flags = EPASS_FACTS_UNKNOWN_CALLS | EPASS_FACTS_ATTACH_TYPE,
 				.helper = NULL,
 				.kfunc = epass_hook_kfunc,
 				.kfunc_role = epass_hook_kfunc_role,
+				.expected_attach_type = prog->expected_attach_type,
 			};
 			rc = epass_compile(epass_default_host(), &facts, NULL, &in, &out);
 		}
