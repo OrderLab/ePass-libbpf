@@ -8420,6 +8420,118 @@ static int epass_hook_kfunc(void *ctx, epass_s32 btf_id, epass_s16 fd_idx,
 	return 0;
 }
 
+/* The BTF a kfunc call (imm, off) was resolved against: vmlinux for off 0,
+ * else the module at that fd_array index. */
+static const struct btf *epass_kfunc_btf(struct bpf_object *obj, epass_s16 fd_idx)
+{
+	int i;
+
+	if (!obj)
+		return NULL;
+	if (fd_idx == 0)
+		return obj->btf_vmlinux;
+	for (i = 0; i < obj->btf_module_cnt; i++) {
+		if (obj->btf_modules[i].fd_array_idx == fd_idx)
+			return obj->btf_modules[i].btf;
+	}
+	return NULL;
+}
+
+/* Whether the first parameter of FUNC t is a pointer to `struct <want>`, the
+ * iterator type the kernel requires of bpf_iter_<type>_{new,next,destroy}. */
+static bool epass_first_arg_is(const struct btf *btf, const struct btf_type *t,
+			       const char *want, size_t len)
+{
+	const struct btf_param *p;
+	const struct btf_type *a;
+	const char *n;
+
+	t = btf__type_by_id(btf, t->type);
+	if (!t || !btf_is_func_proto(t) || btf_vlen(t) < 1)
+		return false;
+	p = btf_params(t);
+	a = btf__type_by_id(btf, p->type);
+	while (a && (btf_is_mod(a) || btf_is_typedef(a)))
+		a = btf__type_by_id(btf, a->type);
+	if (!a || !btf_is_ptr(a))
+		return false;
+	a = btf__type_by_id(btf, a->type);
+	while (a && (btf_is_mod(a) || btf_is_typedef(a)))
+		a = btf__type_by_id(btf, a->type);
+	if (!a || !btf_is_struct(a))
+		return false;
+	n = btf__name_by_offset(btf, a->name_off);
+	return n && strlen(n) == len && !strncmp(n, want, len);
+}
+
+/* Role of a kfunc in a resource the verifier tracks, from its name in the BTF
+ * the call was resolved against (kfunc flags are not in BTF). The kernel
+ * enforces iterator names when it registers KF_ITER_* kfuncs:
+ * bpf_iter_<type>_{new,next,destroy}, first argument struct bpf_iter_<type> *.
+ * ePass destroys an iterator that a check it inserted leaves open (a lowered
+ * throw), with the _destroy found here, and ends an RCU or no-preemption
+ * section the same way. KF_ACQUIRE/KF_RELEASE kfuncs look plain here: a
+ * throw that holds such a reference is left to the verifier.
+ */
+static int epass_hook_kfunc_role(void *ctx, epass_s32 btf_id, epass_s16 fd_idx,
+				 struct epass_kfunc_role *role)
+{
+	const struct btf *btf = epass_kfunc_btf(ctx, fd_idx);
+	const char *name, *partner = NULL;
+	const struct btf_type *t;
+	char buf[128];
+	int id;
+
+	if (!btf)
+		return 1;
+	t = btf__type_by_id(btf, btf_id);
+	if (!t || !btf_is_func(t))
+		return 1;
+	name = btf__name_by_offset(btf, t->name_off);
+	if (!name)
+		return 1;
+	memset(role, 0, sizeof(*role));
+	if (str_has_pfx(name, "bpf_iter_")) {
+		const char *sfx = strrchr(name, '_');
+		size_t base = sfx ? (size_t)(sfx - name) : 0;
+
+		/* name[0..base) is bpf_iter_<type>, the iterator's struct */
+		if (base <= strlen("bpf_iter_") || base + sizeof("_destroy") > sizeof(buf) ||
+		    !epass_first_arg_is(btf, t, name, base))
+			return 0;
+		if (!strcmp(sfx, "_new")) {
+			snprintf(buf, sizeof(buf), "%.*s_destroy", (int)base, name);
+			id = btf__find_by_name_kind(btf, buf, BTF_KIND_FUNC);
+			if (id <= 0)
+				return 1;
+			role->role = EPASS_KFUNC_ITER_NEW;
+			role->partner_btf_id = id;
+			role->partner_fd_idx = fd_idx;
+		} else if (!strcmp(sfx, "_next")) {
+			role->role = EPASS_KFUNC_ITER_NEXT;
+		} else if (!strcmp(sfx, "_destroy")) {
+			role->role = EPASS_KFUNC_ITER_DESTROY;
+		}
+		return 0;
+	}
+	if (fd_idx != 0)
+		return 0;
+	if (!strcmp(name, "bpf_rcu_read_lock"))
+		partner = "bpf_rcu_read_unlock";
+	else if (!strcmp(name, "bpf_preempt_disable"))
+		partner = "bpf_preempt_enable";
+	else if (!strcmp(name, "bpf_rcu_read_unlock") || !strcmp(name, "bpf_preempt_enable"))
+		role->role = EPASS_KFUNC_SECTION_END;
+	if (partner) {
+		id = btf__find_by_name_kind(btf, partner, BTF_KIND_FUNC);
+		if (id <= 0)
+			return 1;
+		role->role = EPASS_KFUNC_SECTION_BEGIN;
+		role->partner_btf_id = id;
+	}
+	return 0;
+}
+
 static int epass_remap_recs(const void *recs, __u32 cnt, __u32 rec_size,
 			    const struct epass_output *out, void **res, __u32 *res_cnt)
 {
@@ -8949,6 +9061,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 				.flags = EPASS_FACTS_UNKNOWN_CALLS,
 				.helper = NULL,
 				.kfunc = epass_hook_kfunc,
+				.kfunc_role = epass_hook_kfunc_role,
 			};
 			rc = epass_compile(epass_default_host(), &facts, NULL, &in, &out);
 		}
