@@ -504,6 +504,12 @@ struct bpf_program {
 	__u32 epass_hint_cnt;
 	struct bpf_hint_info *hint_info;
 	__u32 hint_info_cnt;
+
+	/* ePass arena support (LIBBPF_EPASS_ASAN): the functions of this main
+	 * program as relocated (name, first instruction, length)
+	 */
+	struct epass_func *epass_funcs;
+	__u32 epass_func_cnt;
 };
 
 struct bpf_struct_ops {
@@ -747,6 +753,10 @@ struct bpf_object {
 	struct bpf_map *arena_map;
 	void *arena_data;
 	size_t arena_data_sz;
+	/* ePass arena support (LIBBPF_EPASS_ARENA, LIBBPF_EPASS_ASAN); NULL
+	 * when the variables are unset or the object has no arena map
+	 */
+	struct epass_arena *epass_arena;
 
 	struct kern_feature_cache *feat_cache;
 	char *token_path;
@@ -1041,6 +1051,287 @@ static __u32 epass_hints_for_load(struct bpf_program *prog, const struct bpf_ins
 	return n;
 }
 
+/* ePass arena support: the passes arena_lower (an arena becomes one array
+ * map, for kernels or program types without arena) and heap_asan (a
+ * sanitizer whose shadow lives in the arena) need the loader:
+ *
+ *   LIBBPF_EPASS_ARENA=native|lower|auto  auto = lower if creating the arena fails
+ *   LIBBPF_EPASS_ASAN=1                   the sanitizer, with
+ *     LIBBPF_EPASS_ASAN_MODE=throw|report, LIBBPF_EPASS_ASAN_ALLOC=<func>:<arg>,
+ *     LIBBPF_EPASS_ASAN_FREE=<func>:<arg>, LIBBPF_EPASS_ASAN_SKIP=<func>[,<func>],
+ *     LIBBPF_EPASS_ASAN_RZ (16), _Q (64), _NCPU (possible CPUs), _ELIDE (1)
+ *   LIBBPF_EPASS_ARENA_MAX=<bytes>|strict largest lowered arena (2^28); a larger
+ *                                         declared arena is capped (warning), or
+ *                                         with strict the load fails (limit 2^29)
+ *
+ * They are read when the object is loaded. Without them, or for an object
+ * without an arena map, nothing below runs. Layouts: docs/v2/USAGE.md of
+ * the ePass repository.
+ */
+#define EPASS_ARENA_SENTINEL_ALLOC	0x7ffffff1
+#define EPASS_ARENA_SENTINEL_FREE	0x7ffffff2
+#define EPASS_ARENA_PAGE		4096ULL
+#define EPASS_ARENA_PAD			4096ULL
+#define EPASS_ARENA_DEF_MAX		(1ULL << 28)
+
+enum epass_arena_mode {
+	EPASS_ARENA_NATIVE = 1,
+	EPASS_ARENA_LOWER,
+	EPASS_ARENA_AUTO,
+};
+
+struct epass_func {
+	const char *name;	/* name of the bpf_program (owned by it) */
+	__u32 start;		/* first instruction in the main program */
+	__u32 len;
+};
+
+struct epass_arena {
+	enum epass_arena_mode req;
+	bool created;		/* the arena map (or its substitute) exists */
+	bool lowered;		/* it is the array map of arena_lower */
+	bool asan;
+	bool elide;
+	char asan_mode[8];
+	__u32 rz, q, ncpu;
+	char *alloc_fn, *free_fn, *skip;
+	int alloc_arg, free_arg;
+	__u64 cap;		/* LIBBPF_EPASS_ARENA_MAX */
+	bool strict;		/* LIBBPF_EPASS_ARENA_MAX=strict: never cap */
+	bool capped;		/* the lowered arena is smaller than the declared one */
+	/* kfunc ids the program's calls carry (resolved, or the sentinels) */
+	__s32 alloc_id, free_id;
+	/* layout, set when the map is created */
+	__u64 user_pages;	/* max_entries as declared */
+	__u64 size;		/* bytes from offset 0 (lowered: arena_lower's size=) */
+	__u64 alloc_hdr;	/* lowered: allocator header, size + pad */
+	__u64 bump0;		/* lowered: first page the allocator hands out */
+	__u64 sh, ahdr, quar;	/* sanitizer: shadow, header, quarantine */
+	__u64 shadow_sz, quar_sz;
+	__u64 ulo;		/* (u32)user_vm_start; 0 when lowered */
+	__u64 uhi;		/* user_vm_start >> 32; 0 when lowered */
+	/* arena offset of the globals: one page, so that offset 0 is only
+	 * ever NULL (the offset form of arena_lower and the sanitizer's NULL
+	 * test cannot tell NULL from the address of a global at offset 0)
+	 */
+	__u64 gbias;
+};
+
+static void epass_arena_free(struct epass_arena *ea)
+{
+	if (!ea)
+		return;
+	free(ea->alloc_fn);
+	free(ea->free_fn);
+	free(ea->skip);
+	free(ea);
+}
+
+static int epass_env_u64(const char *name, __u64 def, __u64 min, __u64 max, __u64 *res)
+{
+	const char *v = getenv(name);
+	unsigned long long x;
+	char *end;
+
+	if (!v || !v[0]) {
+		*res = def;
+		return 0;
+	}
+	errno = 0;
+	x = strtoull(v, &end, 0);
+	if (errno || *end || x < min || x > max) {
+		pr_warn("%s=%s: expected a number in [%llu, %llu]\n", name, v,
+			(unsigned long long)min, (unsigned long long)max);
+		return -EINVAL;
+	}
+	*res = x;
+	return 0;
+}
+
+/* <func>:<arg> with arg 1..5 */
+static int epass_env_func_arg(const char *name, char **fn, int *arg)
+{
+	const char *v = getenv(name), *c;
+	char *end;
+	long a;
+
+	if (!v || !v[0])
+		return 0;
+	c = strrchr(v, ':');
+	if (!c || c == v)
+		goto bad;
+	a = strtol(c + 1, &end, 10);
+	if (*end || a < 1 || a > 5)
+		goto bad;
+	*fn = strndup(v, c - v);
+	if (!*fn)
+		return -ENOMEM;
+	*arg = a;
+	return 0;
+bad:
+	pr_warn("%s=%s: expected <function>:<argument 1..5>\n", name, v);
+	return -EINVAL;
+}
+
+/* Read the variables (before relocation: the kfunc sentinels depend on the mode). */
+static int epass_arena_setup(struct bpf_object *obj)
+{
+	const char *m = getenv("LIBBPF_EPASS_ARENA");
+	const char *a = getenv("LIBBPF_EPASS_ASAN");
+	const char *am = getenv("LIBBPF_EPASS_ASAN_MODE");
+	enum epass_arena_mode mode = EPASS_ARENA_NATIVE;
+	struct epass_arena *ea;
+	bool asan = false;
+	__u64 x;
+	int err, ncpu;
+
+	if (m && m[0]) {
+		if (strcmp(m, "native") == 0)
+			mode = EPASS_ARENA_NATIVE;
+		else if (strcmp(m, "lower") == 0)
+			mode = EPASS_ARENA_LOWER;
+		else if (strcmp(m, "auto") == 0)
+			mode = EPASS_ARENA_AUTO;
+		else {
+			pr_warn("LIBBPF_EPASS_ARENA=%s: expected native, lower or auto\n", m);
+			return -EINVAL;
+		}
+	}
+	if (a && a[0]) {
+		if (strcmp(a, "1") == 0)
+			asan = true;
+		else if (strcmp(a, "0") != 0) {
+			pr_warn("LIBBPF_EPASS_ASAN=%s: expected 0 or 1\n", a);
+			return -EINVAL;
+		}
+	}
+	if (mode == EPASS_ARENA_NATIVE && !asan)
+		return 0;
+	if (!obj->arena_map)
+		return 0;
+	if (obj->gen_loader) {
+		pr_warn("object '%s': LIBBPF_EPASS_ARENA/LIBBPF_EPASS_ASAN are ignored for a loader program (light skeleton)\n",
+			obj->name);
+		return 0;
+	}
+
+	ea = calloc(1, sizeof(*ea));
+	if (!ea)
+		return -ENOMEM;
+	ea->req = mode;
+	ea->asan = asan;
+	ea->gbias = EPASS_ARENA_PAGE;
+	ea->alloc_id = EPASS_ARENA_SENTINEL_ALLOC;
+	ea->free_id = EPASS_ARENA_SENTINEL_FREE;
+	/* the verifier bounds a variable map-value offset by 2^29 (BPF_MAX_VAR_OFF) */
+	if (getenv("LIBBPF_EPASS_ARENA_MAX") && strcmp(getenv("LIBBPF_EPASS_ARENA_MAX"), "strict") == 0) {
+		ea->strict = true;
+		ea->cap = 1ULL << 29;
+		err = 0;
+	} else {
+		err = epass_env_u64("LIBBPF_EPASS_ARENA_MAX", EPASS_ARENA_DEF_MAX, 4 * EPASS_ARENA_PAGE,
+				    1ULL << 29, &ea->cap);
+	}
+	if (err)
+		goto err_out;
+	if (asan) {
+		snprintf(ea->asan_mode, sizeof(ea->asan_mode), "%s", am && am[0] ? am : "throw");
+		if (strcmp(ea->asan_mode, "throw") && strcmp(ea->asan_mode, "report")) {
+			pr_warn("LIBBPF_EPASS_ASAN_MODE=%s: expected throw or report\n", am);
+			err = -EINVAL;
+			goto err_out;
+		}
+		err = epass_env_func_arg("LIBBPF_EPASS_ASAN_ALLOC", &ea->alloc_fn, &ea->alloc_arg);
+		err = err ?: epass_env_func_arg("LIBBPF_EPASS_ASAN_FREE", &ea->free_fn, &ea->free_arg);
+		if (err)
+			goto err_out;
+		if (getenv("LIBBPF_EPASS_ASAN_SKIP") && getenv("LIBBPF_EPASS_ASAN_SKIP")[0]) {
+			ea->skip = strdup(getenv("LIBBPF_EPASS_ASAN_SKIP"));
+			if (!ea->skip) {
+				err = -ENOMEM;
+				goto err_out;
+			}
+		}
+		err = epass_env_u64("LIBBPF_EPASS_ASAN_RZ", 16, 8, 256, &x);
+		if (err)
+			goto err_out;
+		if (x % 8) {
+			pr_warn("LIBBPF_EPASS_ASAN_RZ=%llu: must be a multiple of 8\n", (unsigned long long)x);
+			err = -EINVAL;
+			goto err_out;
+		}
+		ea->rz = x;
+		err = epass_env_u64("LIBBPF_EPASS_ASAN_Q", 64, 1, 1 << 16, &x);
+		if (err)
+			goto err_out;
+		ea->q = x;
+		ncpu = libbpf_num_possible_cpus();
+		/* the sanitizer keeps a u64 ring cursor per CPU at header + 64 */
+		err = epass_env_u64("LIBBPF_EPASS_ASAN_NCPU", ncpu > 0 ? min(ncpu, 504) : 1, 1, 504, &x);
+		if (err)
+			goto err_out;
+		ea->ncpu = x;
+		err = epass_env_u64("LIBBPF_EPASS_ASAN_ELIDE", 1, 0, 1, &x);
+		if (err)
+			goto err_out;
+		ea->elide = x;
+	}
+	/* externs are resolved by now: the arena kfuncs' real ids, if any */
+	for (ncpu = 0; ncpu < obj->nr_extern; ncpu++) {
+		const struct extern_desc *ext = &obj->externs[ncpu];
+		const char *n = ext->essent_name ?: ext->name;
+
+		if (ext->type != EXT_KSYM || !ext->is_set || !ext->ksym.type_id)
+			continue;
+		if (strcmp(n, "bpf_arena_alloc_pages") == 0)
+			ea->alloc_id = ext->ksym.kernel_btf_id;
+		else if (strcmp(n, "bpf_arena_free_pages") == 0)
+			ea->free_id = ext->ksym.kernel_btf_id;
+	}
+	obj->epass_arena = ea;
+	pr_debug("object '%s': ePass arena support: mode %s%s\n", obj->name,
+		 mode == EPASS_ARENA_LOWER ? "lower" : mode == EPASS_ARENA_AUTO ? "auto" : "native",
+		 asan ? ", sanitizer" : "");
+	return 0;
+err_out:
+	epass_arena_free(ea);
+	return err;
+}
+
+/* The sentinel for an unresolved weak arena kfunc when lowering may happen
+ * (ePass's arena_lower replaces the call); 0 for any other extern.
+ */
+static __s32 epass_arena_sentinel(const struct bpf_object *obj, const struct extern_desc *ext)
+{
+	const char *name = ext->essent_name ?: ext->name;
+
+	if (!obj->epass_arena || obj->epass_arena->req == EPASS_ARENA_NATIVE)
+		return 0;
+	if (strcmp(name, "bpf_arena_alloc_pages") == 0)
+		return EPASS_ARENA_SENTINEL_ALLOC;
+	if (strcmp(name, "bpf_arena_free_pages") == 0)
+		return EPASS_ARENA_SENTINEL_FREE;
+	return 0;
+}
+
+/* Record where @prog's code starts in @main_prog (as reloc_prog_epass_hints). */
+static int epass_record_func(struct bpf_program *main_prog, const struct bpf_program *prog)
+{
+	struct epass_func *f;
+
+	if (!main_prog->obj->epass_arena || !main_prog->obj->epass_arena->asan)
+		return 0;
+	f = libbpf_reallocarray(main_prog->epass_funcs, main_prog->epass_func_cnt + 1, sizeof(*f));
+	if (!f)
+		return -ENOMEM;
+	main_prog->epass_funcs = f;
+	f += main_prog->epass_func_cnt++;
+	f->name = prog->name;
+	f->start = main_prog == prog ? 0 : prog->sub_insn_off;
+	f->len = prog->sec_insn_cnt;
+	return 0;
+}
+
 void bpf_program__unload(struct bpf_program *prog)
 {
 	if (!prog)
@@ -1065,6 +1356,8 @@ static void bpf_program__exit(struct bpf_program *prog)
 	epass_hints_free(prog);
 	zfree(&prog->hint_info);
 	prog->hint_info_cnt = 0;
+	zfree(&prog->epass_funcs);
+	prog->epass_func_cnt = 0;
 
 	prog->nr_reloc = 0;
 	prog->insns_cnt = 0;
@@ -5729,6 +6022,256 @@ static int map_set_def_max_entries(struct bpf_map *map)
 	return 0;
 }
 
+/* Initial sanitizer state (docs/v2/USAGE.md, arena support): shadow 0xF1
+ * (never allocated) everywhere, 0x00 for the globals, 0xF8 for the shadow,
+ * header and quarantine; header and quarantine zero. On a native arena the
+ * writes go through the user mapping, so every page of these regions is
+ * allocated now and the kernel's page allocator never hands it out.
+ */
+static void epass_asan_init(const struct epass_arena *ea, __u8 *base, size_t globals_sz)
+{
+	__u8 *shadow = base + ea->sh;
+	__u64 lo = ea->sh / 8, hi = (ea->quar + ea->quar_sz) / 8;
+
+	memset(shadow, 0xF1, ea->shadow_sz);
+	memset(shadow + ea->gbias / 8, 0x00, roundup(globals_sz, 8) / 8);
+	if (hi > ea->shadow_sz)
+		hi = ea->shadow_sz;
+	if (lo < hi)
+		memset(shadow + lo, 0xF8, hi - lo);
+	memset(base + ea->ahdr, 0, EPASS_ARENA_PAGE);
+	memset(base + ea->quar, 0, ea->quar_sz);
+}
+
+static __u64 epass_pow2(__u64 x)
+{
+	__u64 p = EPASS_ARENA_PAGE;
+
+	while (p < x)
+		p <<= 1;
+	return p;
+}
+
+/* The arena itself, enlarged by the sanitizer's regions when it is on:
+ * shadow at the old end, covering the whole enlarged arena, then one header
+ * page, then the quarantine.
+ */
+static int epass_arena_create_native(struct bpf_object *obj, struct bpf_map *map)
+{
+	struct epass_arena *ea = obj->epass_arena;
+	/* page 0 is reserved: one more page keeps the declared capacity, unless
+	 * the arena cannot grow (4 GiB, or map_extra puts its end at a 4 GiB
+	 * boundary): then page 0 is taken from the declared arena
+	 */
+	__u64 old = ea->user_pages + ea->gbias / EPASS_ARENA_PAGE, total, S = 0, Q = 0;
+	__u8 *base;
+	int err;
+
+	if (old > (1ULL << 32) / EPASS_ARENA_PAGE ||
+	    (map->map_extra && (map->map_extra >> 32) != ((map->map_extra + old * EPASS_ARENA_PAGE - 1) >> 32)))
+		old = ea->user_pages;
+	if (roundup((__u64)obj->arena_data_sz, EPASS_ARENA_PAGE) + ea->gbias > old * EPASS_ARENA_PAGE) {
+		pr_warn("map '%s': arena of %llu pages has no room for its globals after the reserved page 0\n",
+			map->name, (unsigned long long)ea->user_pages);
+		return -E2BIG;
+	}
+	total = old;
+	map->def.max_entries = total;
+	if (ea->asan) {
+		Q = roundup((__u64)ea->ncpu * ea->q * 8, EPASS_ARENA_PAGE) / EPASS_ARENA_PAGE;
+		S = (old + 1 + Q + 6) / 7;	/* 8 * S >= old + S + 1 + Q */
+		total = old + S + 1 + Q;
+		if (total > (1ULL << 32) / EPASS_ARENA_PAGE) {
+			pr_warn("map '%s': arena of %llu pages with the sanitizer's %llu exceeds 4 GiB\n",
+				map->name, (unsigned long long)old, (unsigned long long)(total - old));
+			return -E2BIG;
+		}
+		if (map->map_extra &&
+		    (map->map_extra >> 32) != ((map->map_extra + total * EPASS_ARENA_PAGE - 1) >> 32)) {
+			pr_warn("map '%s': the arena enlarged by the sanitizer would cross a 4 GiB boundary at map_extra 0x%llx\n",
+				map->name, (unsigned long long)map->map_extra);
+			return -ERANGE;
+		}
+		map->def.max_entries = total;
+	}
+	err = bpf_object__create_map(obj, map, false);
+	if (err) {
+		map->def.max_entries = ea->user_pages;
+		return err;
+	}
+	base = mmap((void *)(long)map->map_extra, bpf_map_mmap_sz(map), PROT_READ | PROT_WRITE,
+		    map->map_extra ? MAP_SHARED | MAP_FIXED : MAP_SHARED, map->fd, 0);
+	if (base == MAP_FAILED) {
+		err = -errno;
+		pr_warn("map '%s': failed to mmap arena: %s\n", map->name, errstr(err));
+		return err;
+	}
+	/* allocate page 0 (a user fault does) so that the kernel never hands it out */
+	*(volatile __u8 *)base = 0;
+	if (obj->arena_data) {
+		memcpy(base + ea->gbias, obj->arena_data, obj->arena_data_sz);
+		zfree(&obj->arena_data);
+	}
+	map->mmaped = base + ea->gbias;	/* the globals, for the skeleton */
+	ea->size = total * EPASS_ARENA_PAGE;
+	ea->ulo = (__u32)(unsigned long)base;
+	ea->uhi = (__u64)(unsigned long)base >> 32;
+	if (ea->asan) {
+		ea->sh = old * EPASS_ARENA_PAGE;
+		ea->shadow_sz = S * EPASS_ARENA_PAGE;
+		ea->ahdr = ea->sh + ea->shadow_sz;
+		ea->quar = ea->ahdr + EPASS_ARENA_PAGE;
+		ea->quar_sz = Q * EPASS_ARENA_PAGE;
+		epass_asan_init(ea, base, obj->arena_data_sz);
+	}
+	ea->lowered = false;
+	ea->created = true;
+	pr_debug("map '%s': arena of %llu pages (%llu for the program), user_vm_start %p\n",
+		 map->name, (unsigned long long)total, (unsigned long long)ea->user_pages, base);
+	return 0;
+}
+
+/* arena_lower's substitute: one BPF_MAP_TYPE_ARRAY entry, BPF_F_MMAPABLE,
+ * value [0,size) the arena (globals at their offsets), [size,size+pad)
+ * slack, [size+pad,+4096) the allocator header {bump, freelist, n_alloc,
+ * n_free, n_fail}. size is a power of two. The bump allocator hands out
+ * pages upwards from its initial value, so the sanitizer's regions (shadow
+ * over all of [0,size), header, quarantine) sit right after the globals,
+ * below it.
+ */
+static int epass_arena_create_lowered(struct bpf_object *obj, struct bpf_map *map)
+{
+	struct epass_arena *ea = obj->epass_arena;
+	__u64 user = ea->user_pages * EPASS_ARENA_PAGE;
+	/* page 0 reserved (offset 0 is NULL), the globals, then the heap */
+	__u64 first = ea->gbias + roundup((__u64)obj->arena_data_sz, EPASS_ARENA_PAGE);
+	__u64 size, shadow = 0, qsz = 0, regions = 0, need, *hdr;
+	__u8 *mem;
+	int err;
+
+	if (map->pin_path || map->reused) {
+		pr_warn("map '%s': a pinned or reused arena map cannot be lowered by ePass\n", map->name);
+		return -EOPNOTSUPP;
+	}
+	if (ea->asan)
+		qsz = roundup((__u64)ea->ncpu * ea->q * 8, EPASS_ARENA_PAGE);
+	/* the declared capacity plus the reserved page 0 plus the regions */
+	need = user + ea->gbias;
+	size = epass_pow2(need);
+	for (;;) {
+		if (ea->asan) {
+			shadow = max(EPASS_ARENA_PAGE, size / 8);
+			regions = shadow + EPASS_ARENA_PAGE + qsz;
+		}
+		if (need + regions <= size || size >= ea->cap)
+			break;
+		size <<= 1;
+	}
+	if (size > ea->cap) {
+		size = ea->cap;
+		while (size & (size - 1))
+			size &= size - 1;
+		if (ea->asan) {
+			shadow = max(EPASS_ARENA_PAGE, size / 8);
+			regions = shadow + EPASS_ARENA_PAGE + qsz;
+		}
+	}
+	if (need + regions > size && ea->strict) {
+		pr_warn("map '%s': arena of %llu bytes cannot be lowered: the lowered arena is at most %llu bytes (LIBBPF_EPASS_ARENA_MAX=strict)\n",
+			map->name, (unsigned long long)user, (unsigned long long)size);
+		return -E2BIG;
+	}
+	if (first + regions >= size) {
+		pr_warn("map '%s': lowered arena: %llu bytes (LIBBPF_EPASS_ARENA_MAX) leave no heap after %llu bytes of globals and sanitizer regions\n",
+			map->name, (unsigned long long)size, (unsigned long long)(first + regions));
+		return -E2BIG;
+	}
+	if (need + regions > size) {
+		/* the same program with a smaller arena: allocations fail
+		 * earlier and addresses wrap at size instead of at 4 GiB
+		 */
+		pr_warn("map '%s': arena of %llu bytes lowered to %llu bytes (LIBBPF_EPASS_ARENA_MAX=%llu): allocations fail earlier and addresses wrap at %llu; LIBBPF_EPASS_ARENA_MAX=strict refuses instead\n",
+			map->name, (unsigned long long)user, (unsigned long long)size,
+			(unsigned long long)ea->cap, (unsigned long long)size);
+		ea->capped = true;
+	}
+
+	map->def.type = BPF_MAP_TYPE_ARRAY;
+	map->def.key_size = sizeof(int);
+	map->def.value_size = size + EPASS_ARENA_PAD + EPASS_ARENA_PAGE;
+	map->def.max_entries = 1;
+	map->def.map_flags = BPF_F_MMAPABLE;
+	map->map_extra = 0;
+	map->btf_key_type_id = 0;
+	map->btf_value_type_id = 0;
+	err = bpf_object__create_map(obj, map, false);
+	if (err)
+		return err;
+	mem = mmap(NULL, bpf_map_mmap_sz(map), PROT_READ | PROT_WRITE, MAP_SHARED, map->fd, 0);
+	if (mem == MAP_FAILED) {
+		err = -errno;
+		pr_warn("map '%s': failed to mmap the lowered arena: %s\n", map->name, errstr(err));
+		return err;
+	}
+	if (obj->arena_data) {
+		memcpy(mem + ea->gbias, obj->arena_data, obj->arena_data_sz);
+		zfree(&obj->arena_data);
+	}
+	ea->size = size;
+	ea->alloc_hdr = size + EPASS_ARENA_PAD;
+	ea->ulo = 0;
+	ea->uhi = 0;
+	ea->bump0 = first;
+	if (ea->asan) {
+		ea->sh = first;
+		ea->shadow_sz = shadow;
+		ea->ahdr = ea->sh + shadow;
+		ea->quar = ea->ahdr + EPASS_ARENA_PAGE;
+		ea->quar_sz = qsz;
+		ea->bump0 = ea->quar + qsz;
+		epass_asan_init(ea, mem, obj->arena_data_sz);
+	}
+	/* The heap gets exactly the native arena's capacity (the declared pages
+	 * minus the globals' pages): the bump allocator starts that many pages
+	 * below size, so allocation fails where it fails natively.
+	 */
+	if (ea->user_pages * EPASS_ARENA_PAGE > roundup((__u64)obj->arena_data_sz, EPASS_ARENA_PAGE)) {
+		__u64 cap = ea->user_pages * EPASS_ARENA_PAGE - roundup((__u64)obj->arena_data_sz, EPASS_ARENA_PAGE);
+
+		if (cap < size && size - cap > ea->bump0)	/* capped: the heap is what is left */
+			ea->bump0 = size - cap;
+	}
+	hdr = (__u64 *)(mem + ea->alloc_hdr);
+	hdr[0] = ea->bump0;	/* bump */
+	hdr[1] = 0;		/* freelist: empty */
+	hdr[2] = hdr[3] = hdr[4] = 0;	/* n_alloc, n_free, n_fail */
+	map->mmaped = mem + ea->gbias;	/* skeleton globals and bpf_map__initial_value() */
+	ea->lowered = true;
+	ea->created = true;
+	pr_info("map '%s': arena lowered by ePass to an array map of %llu bytes (arena %llu bytes, heap from %llu)\n",
+		map->name, (unsigned long long)map->def.value_size, (unsigned long long)size,
+		(unsigned long long)ea->bump0);
+	return 0;
+}
+
+static int epass_arena_create(struct bpf_object *obj, struct bpf_map *map)
+{
+	struct epass_arena *ea = obj->epass_arena;
+	int err;
+
+	ea->user_pages = map->def.max_entries;
+	if (ea->req != EPASS_ARENA_LOWER) {
+		err = epass_arena_create_native(obj, map);
+		if (!err || ea->req == EPASS_ARENA_NATIVE)
+			return err;
+		/* (a created arena whose mmap failed is dropped by the lowered map's reuse of its fd) */
+		map->def.max_entries = ea->user_pages;
+		pr_info("map '%s': creating the arena failed (%s): ePass lowers it (LIBBPF_EPASS_ARENA=auto)\n",
+			map->name, errstr(err));
+	}
+	return epass_arena_create_lowered(obj, map);
+}
+
 static int
 bpf_object__create_maps(struct bpf_object *obj)
 {
@@ -5783,7 +6326,17 @@ retry:
 			}
 		}
 
-		if (map->reused) {
+		if (obj->epass_arena && map == obj->arena_map) {
+			if (map->reused) {
+				pr_warn("map '%s': ePass arena support needs to create the arena map; it cannot be pinned or reused\n",
+					map->name);
+				err = -EOPNOTSUPP;
+				goto err_out;
+			}
+			err = epass_arena_create(obj, map);
+			if (err)
+				goto err_out;
+		} else if (map->reused) {
 			pr_debug("map '%s': skipping creation (preset fd=%d)\n",
 				 map->name, map->fd);
 		} else {
@@ -6412,6 +6965,8 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 		case RELO_DATA:
 			map = &obj->maps[relo->map_idx];
 			insn[1].imm = insn[0].imm + relo->sym_off;
+			if (obj->epass_arena && map == obj->arena_map)
+				insn[1].imm += obj->epass_arena->gbias;
 			if (obj->gen_loader) {
 				insn[0].src_reg = BPF_PSEUDO_MAP_IDX_VALUE;
 				insn[0].imm = relo->map_idx;
@@ -6451,6 +7006,14 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 			if (ext->is_set) {
 				insn[0].imm = ext->ksym.kernel_btf_id;
 				insn[0].off = ext->ksym.btf_fd_idx;
+			} else if (epass_arena_sentinel(obj, ext)) {
+				/* arena kfunc on a kernel without arena: ePass's
+				 * arena_lower replaces the call
+				 */
+				insn[0].imm = epass_arena_sentinel(obj, ext);
+				insn[0].off = 0;
+				pr_debug("prog '%s': relo #%d: insn #%d calls unresolved kfunc '%s': ePass sentinel id 0x%x\n",
+					 prog->name, i, relo->insn_idx, ext->name, insn[0].imm);
 			} else { /* unresolved weak kfunc call */
 				poison_kfunc_call(prog, i, relo->insn_idx, insn,
 						  relo->ext_idx, ext);
@@ -6713,6 +7276,9 @@ bpf_object__reloc_code(struct bpf_object *obj, struct bpf_program *main_prog,
 	if (err)
 		return err;
 	reloc_prog_epass_hints(main_prog, prog);
+	err = epass_record_func(main_prog, prog);
+	if (err)
+		return err;
 
 	for (insn_idx = 0; insn_idx < prog->sec_insn_cnt; insn_idx++) {
 		insn = &main_prog->insns[prog->sub_insn_off + insn_idx];
@@ -6908,6 +7474,7 @@ bpf_object__relocate_calls(struct bpf_object *obj, struct bpf_program *prog)
 	}
 	for (i = 0; i < prog->epass_hint_cnt; i++)
 		prog->epass_hints[i].placed = -1;
+	prog->epass_func_cnt = 0;
 
 	err = bpf_object__reloc_code(obj, prog, prog);
 	if (err)
@@ -7801,6 +8368,25 @@ static int epass_hook_kfunc(void *ctx, epass_s32 btf_id, epass_s16 fd_idx,
 
 	if (!obj)
 		return 1;
+	/* ePass arena support: the two arena kfuncs, by their sentinel id (no
+	 * arena in the kernel) or their real one, have fixed signatures
+	 */
+	if (obj->epass_arena && fd_idx == 0) {
+		if (btf_id == obj->epass_arena->alloc_id || btf_id == EPASS_ARENA_SENTINEL_ALLOC) {
+			sig->nargs = 5;
+			sig->optional_from = 5;
+			sig->ret = EPASS_RET_SCALAR;
+			sig->reserved = 0;
+			return 0;
+		}
+		if (btf_id == obj->epass_arena->free_id || btf_id == EPASS_ARENA_SENTINEL_FREE) {
+			sig->nargs = 3;
+			sig->optional_from = 3;
+			sig->ret = EPASS_RET_VOID;
+			sig->reserved = 0;
+			return 0;
+		}
+	}
 	if (fd_idx == 0) {
 		btf = obj->btf_vmlinux;
 	} else {
@@ -7893,6 +8479,245 @@ static const char *epass_popt_for(const struct bpf_program *prog)
 	snprintf(name, sizeof(name), "LIBBPF_EPASS_POPT_%s", prog->name);
 	v = getenv(name);
 	return v ? v : getenv("LIBBPF_EPASS_POPT");
+}
+
+struct epass_sb {
+	char *buf;
+	size_t len, cap;
+	int err;
+};
+
+static __attribute__((format(printf, 2, 3)))
+void epass_sb_add(struct epass_sb *sb, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (sb->err)
+		return;
+	for (;;) {
+		va_start(ap, fmt);
+		n = vsnprintf(sb->buf ? sb->buf + sb->len : NULL, sb->buf ? sb->cap - sb->len : 0, fmt, ap);
+		va_end(ap);
+		if (n < 0) {
+			sb->err = -EINVAL;
+			return;
+		}
+		if (sb->buf && sb->len + n < sb->cap) {
+			sb->len += n;
+			return;
+		}
+		sb->cap = max(sb->cap * 2, sb->len + n + 256);
+		sb->buf = realloc(sb->buf, sb->cap);
+		if (!sb->buf) {
+			sb->err = -ENOMEM;
+			return;
+		}
+	}
+}
+
+/* Does the program as relocated use the arena (an ld_imm64 of the arena
+ * map, or a call of an arena kfunc)? Only such programs get the passes.
+ */
+static bool epass_prog_uses_arena(const struct bpf_object *obj, const struct bpf_insn *insns, size_t cnt)
+{
+	const struct epass_arena *ea = obj->epass_arena;
+	int fd = obj->arena_map->fd;
+	size_t i;
+
+	for (i = 0; i < cnt; i++) {
+		const struct bpf_insn *x = &insns[i];
+
+		if (x->code == (BPF_LD | BPF_IMM | BPF_DW)) {
+			if ((x->src_reg == BPF_PSEUDO_MAP_FD || x->src_reg == BPF_PSEUDO_MAP_VALUE) &&
+			    x->imm == fd)
+				return true;
+			i++;
+		} else if (x->code == (BPF_JMP | BPF_CALL) && x->src_reg == BPF_PSEUDO_KFUNC_CALL && x->off == 0 &&
+			   (x->imm == ea->alloc_id || x->imm == ea->free_id)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The function of @prog named @name: its index in prog->epass_funcs, -1 if
+ * the program has none (or more than one) of that name.
+ */
+static int epass_func_find(const struct bpf_program *prog, const char *name, size_t len)
+{
+	int i, found = -1;
+
+	for (i = 0; i < (int)prog->epass_func_cnt; i++) {
+		if (strlen(prog->epass_funcs[i].name) != len || strncmp(prog->epass_funcs[i].name, name, len))
+			continue;
+		if (found >= 0) {
+			pr_warn("prog '%s': more than one function named '%.*s'; LIBBPF_EPASS_ASAN_* ignores it\n",
+				prog->name, (int)len, name);
+			return -1;
+		}
+		found = i;
+	}
+	return found;
+}
+
+static int epass_func_at(const struct bpf_program *prog, __u32 insn)
+{
+	int i;
+
+	for (i = 0; i < (int)prog->epass_func_cnt; i++)
+		if (prog->epass_funcs[i].start == insn)
+			return i;
+	return -1;
+}
+
+/* Mark @f and every function it calls or passes as a callback, transitively. */
+static void epass_mark_callees(const struct bpf_program *prog, const struct bpf_insn *insns,
+			       size_t cnt, int f, bool *mark)
+{
+	int *work, n = 0, g, i;
+
+	if (f < 0 || mark[f])
+		return;
+	work = calloc(prog->epass_func_cnt, sizeof(*work));
+	if (!work)
+		return;
+	mark[f] = true;
+	work[n++] = f;
+	while (n) {
+		const struct epass_func *fn = &prog->epass_funcs[work[--n]];
+		size_t end = min((size_t)fn->start + fn->len, cnt);
+
+		for (i = fn->start; i < (int)end; i++) {
+			const struct bpf_insn *x = &insns[i];
+			bool ref = (x->code == (BPF_JMP | BPF_CALL) && x->src_reg == BPF_PSEUDO_CALL) ||
+				   (x->code == (BPF_LD | BPF_IMM | BPF_DW) && x->src_reg == BPF_PSEUDO_FUNC);
+
+			if (ref) {
+				g = epass_func_at(prog, i + x->imm + 1);
+				if (g >= 0 && !mark[g]) {
+					mark[g] = true;
+					work[n++] = g;
+				}
+			}
+			if (x->code == (BPF_LD | BPF_IMM | BPF_DW))
+				i++;
+		}
+	}
+	free(work);
+}
+
+static void epass_asan_func_opt(struct epass_sb *sb, const struct bpf_program *prog,
+				const char *key, const char *fn, int arg)
+{
+	int f;
+
+	if (!fn)
+		return;
+	f = epass_func_find(prog, fn, strlen(fn));
+	if (f < 0) {
+		pr_debug("prog '%s': no function '%s' (LIBBPF_EPASS_ASAN_%s): page-level sanitizer for it\n",
+			 prog->name, fn, key[0] == 'a' ? "ALLOC" : "FREE");
+		return;
+	}
+	epass_sb_add(sb, ",%s=@%u:%d", key, prog->epass_funcs[f].start, arg);
+}
+
+static void epass_asan_opt(struct epass_sb *sb, const struct bpf_object *obj,
+			   const struct bpf_program *prog, const struct bpf_insn *insns, size_t cnt)
+{
+	const struct epass_arena *ea = obj->epass_arena;
+	bool *skip = calloc(prog->epass_func_cnt + 1, sizeof(*skip));
+	const char *s, *e;
+	__u32 i, n = 0;
+
+	if (!skip) {
+		sb->err = -ENOMEM;
+		return;
+	}
+	/* lim: the shadow covers arena offsets [0, lim); palloc/pfree: the ids
+	 * the arena kfunc calls carry; glob: bytes of globals at offset 0
+	 */
+	epass_sb_add(sb, "heap_asan(sh=%llu,hdr=%llu,ulo=%llu,lim=%llu,uhi=%llu,palloc=%d,pfree=%d,glob=%zu",
+		     (unsigned long long)ea->sh, (unsigned long long)ea->ahdr, (unsigned long long)ea->ulo,
+		     (unsigned long long)ea->size, (unsigned long long)ea->uhi, ea->alloc_id, ea->free_id,
+		     (size_t)ea->gbias + obj->arena_data_sz);
+	epass_asan_func_opt(sb, prog, "alloc", ea->alloc_fn, ea->alloc_arg);
+	epass_asan_func_opt(sb, prog, "free", ea->free_fn, ea->free_arg);
+	/* not instrumented: the allocator (alloc, free, LIBBPF_EPASS_ASAN_SKIP)
+	 * and everything it calls
+	 */
+	if (ea->alloc_fn)
+		epass_mark_callees(prog, insns, cnt, epass_func_find(prog, ea->alloc_fn, strlen(ea->alloc_fn)), skip);
+	if (ea->free_fn)
+		epass_mark_callees(prog, insns, cnt, epass_func_find(prog, ea->free_fn, strlen(ea->free_fn)), skip);
+	for (s = ea->skip; s && *s; s = *e ? e + 1 : e) {
+		e = strchrnul(s, ',');
+		if (e == s)
+			continue;
+		i = epass_func_find(prog, s, e - s);
+		if ((int)i < 0)
+			pr_debug("prog '%s': no function '%.*s' (LIBBPF_EPASS_ASAN_SKIP)\n", prog->name, (int)(e - s), s);
+		epass_mark_callees(prog, insns, cnt, (int)i, skip);
+	}
+	for (i = 0; i < prog->epass_func_cnt; i++) {
+		if (!skip[i])
+			continue;
+		epass_sb_add(sb, "%s@%u", n++ ? "," : ",skip=", prog->epass_funcs[i].start);
+	}
+	epass_sb_add(sb, ",rz=%u,q=%u,ncpu=%u,mode=%s,elide=%d)", ea->rz, ea->q, ea->ncpu,
+		     ea->asan_mode, ea->elide ? 1 : 0);
+	free(skip);
+}
+
+/* The popt for a program that uses the arena: the user's popt followed by
+ * heap_asan(...) and arena_lower(...) as the arena support asks. Returns 1
+ * and a malloc'd *popt, 0 if the program gets none, or a negative errno.
+ */
+static int epass_arena_popt(const struct bpf_object *obj, const struct bpf_program *prog,
+			    const struct bpf_insn *insns, size_t cnt, const char *user, char **popt)
+{
+	const struct epass_arena *ea = obj->epass_arena;
+	struct epass_sb sb = {};
+	bool asan, lower;
+
+	*popt = NULL;
+	if (!ea || !ea->created || !epass_prog_uses_arena(obj, insns, cnt))
+		return 0;
+	asan = ea->asan;
+	lower = ea->lowered;
+	if (!asan && !lower)
+		return 0;
+	if (user && user[0])
+		epass_sb_add(&sb, "%s", user);
+	if (asan && user && strstr(user, "heap_asan")) {
+		pr_warn("prog '%s': the popt names heap_asan: it is used as given\n", prog->name);
+		asan = false;
+	}
+	if (lower && user && strstr(user, "arena_lower")) {
+		pr_warn("prog '%s': the popt names arena_lower: it is used as given\n", prog->name);
+		lower = false;
+	}
+	if (asan) {
+		if (sb.len)
+			epass_sb_add(&sb, ",");
+		epass_asan_opt(&sb, obj, prog, insns, cnt);
+	}
+	if (lower)
+		epass_sb_add(&sb, "%sarena_lower(fd=%d,size=%llu,pad=%llu,hdr=%llu,alloc=%d,free=%d)",
+			     sb.len ? "," : "", obj->arena_map->fd, (unsigned long long)ea->size,
+			     EPASS_ARENA_PAD, (unsigned long long)ea->alloc_hdr, ea->alloc_id, ea->free_id);
+	if (sb.err) {
+		free(sb.buf);
+		return sb.err;
+	}
+	if (!sb.buf) {
+		epass_sb_add(&sb, "%s", "");
+		if (sb.err)
+			return sb.err;
+	}
+	*popt = sb.buf;
+	return 1;
 }
 
 /* LIBBPF_EPASS_DUMP_DIR=<dir>: write what ePass was given and what it returned
@@ -8040,6 +8865,24 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	const char* enable_epass = getenv("LIBBPF_ENABLE_EPASS");
 	const char* enable_autoreload = getenv("LIBBPF_ENABLE_AUTORELOAD");
 	bool autoreload = false;
+	/* ePass arena support: a program that uses the arena gets arena_lower
+	 * and/or heap_asan; ePass then runs in user space even without
+	 * LIBBPF_ENABLE_EPASS, and the load fails rather than fall back to the
+	 * original program (unlowered or unchecked).
+	 */
+	char *arena_popt = NULL;
+	bool epass_arena = false;
+
+	ret = epass_arena_popt(obj, prog, insns, insns_cnt, epass_popt_for(prog), &arena_popt);
+	if (ret < 0) {
+		pr_warn("prog '%s': failed to build the ePass arena options: %s\n", prog->name, errstr(ret));
+		goto out;
+	}
+	if (ret > 0) {
+		epass_arena = true;
+		pr_debug("prog '%s': ePass arena popt: %s\n", prog->name, arena_popt);
+	}
+	ret = 0;
 	const char* log_level_str = getenv("LIBBPF_LOG_LEVEL");
 	if (log_level_str) {
 		if (strcmp(log_level_str, "2") == 0) {
@@ -8057,7 +8900,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		pr_info("Running autoreload on program '%s'\n", prog->name);
 	}
 	const char *epass_kernel = getenv("LIBBPF_EPASS_KERNEL");
-	if (enable_epass && strcmp(enable_epass, "1") == 0 &&
+	if (enable_epass && strcmp(enable_epass, "1") == 0 && !epass_arena &&
 	    epass_kernel && strcmp(epass_kernel, "1") == 0) {
 		/* Kernel mode: the kernel runs ePass under its policy
 		 * (CONFIG_BPF_EPASS) on the bytecode and remaps func_info
@@ -8068,9 +8911,9 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		load_attr.epass_popt = epass_popt_for(prog);
 		pr_info("prog '%s': requesting in-kernel ePass\n", prog->name);
 		is_original = true;
-	} else if (enable_epass && strcmp(enable_epass, "1") == 0) {
+	} else if ((enable_epass && strcmp(enable_epass, "1") == 0) || epass_arena) {
 		const char *gopt = getenv("LIBBPF_EPASS_GOPT");
-		const char *popt = epass_popt_for(prog);
+		const char *popt = epass_arena ? arena_popt : epass_popt_for(prog);
 		/* The BTF func_info records give the start (in slots) of every
 		 * subprogram, including one that nothing calls (an exception callback).
 		 */
@@ -8121,6 +8964,13 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 				prog->name, errstr(rc));
 			epass_output_free(&out);
 			ret = rc;
+			goto out;
+		}
+		if (rc == 1 && epass_arena) {
+			pr_warn("prog '%s': ePass did not apply the arena passes (%s); not loading it\n",
+				prog->name, out.error ? errstr(out.error) : "ePass did not run");
+			ret = out.error < 0 ? out.error : -EINVAL;
+			epass_output_free(&out);
 			goto out;
 		}
 		if (rc == 0 && load_attr.func_info_cnt) {
@@ -8256,7 +9106,7 @@ retry_load:
 		goto retry_load;
 	}
 
-	if (!is_original && autoreload){
+	if (!is_original && autoreload && !epass_arena) {
 		printf("Reloading using original instructions\n");
 		// Change to original insns
 		bpf_program__set_insns(prog, backup_insns, backup_insns_cnt);
@@ -8298,6 +9148,7 @@ retry_load:
 	}
 
 out:
+	free(arena_popt);
 	free(backup_insns);
 	free(epass_func_info);
 	free(epass_line_info);
@@ -9266,6 +10117,7 @@ static int bpf_object_prepare(struct bpf_object *obj, const char *target_btf_pat
 	err = err ? : bpf_object__sanitize_maps(obj);
 	err = err ? : bpf_object__init_kern_struct_ops_maps(obj);
 	err = err ? : bpf_object_adjust_struct_ops_autoload(obj);
+	err = err ? : epass_arena_setup(obj);
 	err = err ? : bpf_object__relocate(obj, obj->btf_custom_path ? : target_btf_path);
 	err = err ? : bpf_object__sanitize_and_load_btf(obj);
 	err = err ? : bpf_object__create_maps(obj);
@@ -9758,7 +10610,10 @@ static void bpf_map__destroy(struct bpf_map *map)
 	zfree(&map->init_slots);
 	map->init_slots_sz = 0;
 
-	if (map->mmaped && map->mmaped != map->obj->arena_data)
+	if (map->mmaped && map->obj->epass_arena && map == map->obj->arena_map &&
+	    map->obj->epass_arena->created)
+		munmap((char *)map->mmaped - map->obj->epass_arena->gbias, bpf_map_mmap_sz(map));
+	else if (map->mmaped && map->mmaped != map->obj->arena_data)
 		munmap(map->mmaped, bpf_map_mmap_sz(map));
 	map->mmaped = NULL;
 
@@ -9806,6 +10661,8 @@ void bpf_object__close(struct bpf_object *obj)
 
 	zfree(&obj->btf_custom_path);
 	zfree(&obj->kconfig);
+	epass_arena_free(obj->epass_arena);
+	obj->epass_arena = NULL;
 
 	for (i = 0; i < obj->nr_extern; i++)
 		zfree(&obj->externs[i].essent_name);
@@ -11112,12 +11969,64 @@ void *bpf_map__initial_value(const struct bpf_map *map, size_t *psize)
 	if (!map->mmaped)
 		return NULL;
 
-	if (map->def.type == BPF_MAP_TYPE_ARENA)
+	if (map->def.type == BPF_MAP_TYPE_ARENA ||
+	    (map->obj->epass_arena && map == map->obj->arena_map))
 		*psize = map->obj->arena_data_sz;
 	else
 		*psize = map->def.value_size;
 
 	return map->mmaped;
+}
+
+int bpf_map__epass_arena_info(const struct bpf_map *map, struct bpf_epass_arena_info *info)
+{
+	const struct epass_arena *ea = map->obj->epass_arena;
+
+	if (!ea || !ea->created || map != map->obj->arena_map || !map->mmaped)
+		return libbpf_err(-ENOENT);
+	memset(info, 0, sizeof(*info));
+	info->mode = ea->lowered ? BPF_EPASS_ARENA_LOWERED : BPF_EPASS_ARENA_NATIVE;
+	info->asan = ea->asan;
+	info->base = (char *)map->mmaped - ea->gbias;
+	info->size = ea->size;
+	info->user_size = ea->user_pages * EPASS_ARENA_PAGE;
+	info->capped = ea->capped;
+	if (ea->lowered)
+		info->alloc = (volatile __u64 *)((char *)info->base + ea->alloc_hdr);
+	if (ea->asan) {
+		info->asan_shadow = ea->sh;
+		info->asan_hdr = ea->ahdr;
+		info->asan_quar = ea->quar;
+		info->asan_rec = (volatile __u64 *)((char *)info->base + ea->ahdr);
+	}
+	return 0;
+}
+
+void *bpf_map__epass_arena_ptr(const struct bpf_map *map, __u64 val)
+{
+	struct bpf_epass_arena_info info;
+	__u64 off;
+
+	if (!val || bpf_map__epass_arena_info(map, &info))
+		return NULL;
+	if (info.mode == BPF_EPASS_ARENA_LOWERED)
+		off = (__u32)val;
+	else	/* the arena does not cross a 4 GiB boundary */
+		off = (__u32)(val - (unsigned long)info.base);
+	return off < info.size ? (char *)info.base + off : NULL;
+}
+
+__u64 bpf_map__epass_arena_val(const struct bpf_map *map, const void *p)
+{
+	struct bpf_epass_arena_info info;
+	__u64 off;
+
+	if (!p || bpf_map__epass_arena_info(map, &info))
+		return 0;
+	off = (const char *)p - (const char *)info.base;
+	if (off >= info.size)
+		return 0;
+	return info.mode == BPF_EPASS_ARENA_LOWERED ? off : (__u64)(unsigned long)p;
 }
 
 bool bpf_map__is_internal(const struct bpf_map *map)

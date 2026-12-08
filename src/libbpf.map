@@ -436,6 +436,9 @@ LIBBPF_1.6.0 {
 		bpf_linker__add_buf;
 		bpf_linker__add_fd;
 		bpf_linker__new_fd;
+		bpf_map__epass_arena_info;
+		bpf_map__epass_arena_ptr;
+		bpf_map__epass_arena_val;
 		bpf_object__prepare;
 		bpf_program__hint_info;
 		btf__add_decl_attr;

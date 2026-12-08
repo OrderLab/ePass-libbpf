@@ -1092,6 +1092,60 @@ LIBBPF_API int bpf_map__set_initial_value(struct bpf_map *map,
 					  const void *data, size_t size);
 LIBBPF_API void *bpf_map__initial_value(const struct bpf_map *map, size_t *psize);
 
+/* ePass arena support (LIBBPF_EPASS_ARENA, LIBBPF_EPASS_ASAN). */
+enum bpf_epass_arena_mode {
+	BPF_EPASS_ARENA_NONE = 0,	/* not managed by the arena support */
+	BPF_EPASS_ARENA_NATIVE = 1,	/* a BPF_MAP_TYPE_ARENA map */
+	BPF_EPASS_ARENA_LOWERED = 2,	/* the array map of ePass's arena_lower */
+};
+
+struct bpf_epass_arena_info {
+	__u32 mode;		/* enum bpf_epass_arena_mode */
+	__u32 asan;		/* 1 if the sanitizer's regions exist */
+	void *base;		/* user address of arena offset 0 */
+	__u64 size;		/* bytes from base: the (enlarged) arena; lowered: arena_lower's size */
+	__u64 user_size;	/* the arena's size as declared (max_entries pages) */
+	/* lowered only, else NULL: allocator header {bump, freelist, n_alloc, n_free, n_fail} */
+	volatile __u64 *alloc;
+	/* sanitizer only, else 0/NULL: offsets of shadow, header, quarantine,
+	 * and the violation record {count, first_kind, first_pc, first_addr}
+	 * at the header
+	 */
+	__u64 asan_shadow, asan_hdr, asan_quar;
+	volatile __u64 *asan_rec;
+	/* lowered only: 1 if the lowered arena (size) is smaller than the
+	 * declared one (user_size, LIBBPF_EPASS_ARENA_MAX): addresses wrap at size
+	 */
+	__u32 capped;
+	__u32 reserved;
+};
+
+/**
+ * @brief **bpf_map__epass_arena_info()** describes an arena map that the
+ * ePass arena support created (after bpf_object__load()).
+ * @param map the object's arena map
+ * @param info filled in
+ * @return 0, or -ENOENT if the map is not such an arena
+ *
+ * In lowered mode the pointers the program stores in the arena are offsets
+ * from arena offset 0, not user addresses: translate them with
+ * bpf_map__epass_arena_ptr().
+ */
+LIBBPF_API int bpf_map__epass_arena_info(const struct bpf_map *map, struct bpf_epass_arena_info *info);
+
+/**
+ * @brief **bpf_map__epass_arena_ptr()** turns an arena pointer that the
+ * program stored (native: a user address; lowered: an offset) into a user
+ * address; NULL for 0 or a value outside the arena.
+ */
+LIBBPF_API void *bpf_map__epass_arena_ptr(const struct bpf_map *map, __u64 val);
+
+/**
+ * @brief **bpf_map__epass_arena_val()** is the inverse: the value the program
+ * expects for user address @p in the arena (0 for NULL or outside).
+ */
+LIBBPF_API __u64 bpf_map__epass_arena_val(const struct bpf_map *map, const void *p);
+
 /**
  * @brief **bpf_map__is_internal()** tells the caller whether or not the
  * passed map is a special map created by libbpf automatically for things like
