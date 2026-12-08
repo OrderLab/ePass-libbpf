@@ -43,6 +43,7 @@
 #include <sys/vfs.h>
 #include <sys/utsname.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <libelf.h>
 #include <gelf.h>
 #include <zlib.h>
@@ -8871,6 +8872,143 @@ static void epass_dump(const struct bpf_object *obj, const struct bpf_program *p
 	}
 }
 
+/* LIBBPF_EPASS_TIMING=1: for every program load, print one line on stderr
+ * with what the load cost, whether or not ePass is on (so that the same
+ * loader gives the baseline too):
+ *
+ *   epass-timing: obj=O prog=P epass=0|1|k compile_us=N insns_in=N insns_out=N
+ *     loads=N ok=0|1 err=N final=e|o|k load_us=N verified_insns=N verifier_us=N
+ *     total_us=N att=KIND:WALL_US:ERR:VERIFIER_US:PROCESSED[,...]
+ *
+ * epass is 0 (hook off), 1 (user-space hook) or k (in-kernel ePass, where
+ * the compile happens inside the syscall and compile_us is -). loads counts
+ * the BPF_PROG_LOAD calls of this program, whatever caused them (verifier
+ * hints dropped, the original loaded again after a rejection of ePass's
+ * output, a log requested after a failure, a larger log buffer); att lists
+ * each of them: KIND e (ePass's output), o (the original program) or k,
+ * WALL_US the wall clock around the syscall, ERR 0 or an errno,
+ * VERIFIER_US and PROCESSED the kernel's "verification time" and "processed
+ * insns" statistics of that attempt. verified_insns is bpf_prog_info's
+ * count for the loaded program, load_us the sum of the WALL_US, total_us the
+ * wall clock from entering this function (ePass compile and the query of
+ * verified_insns included) to leaving it, final the form that loaded. A
+ * field that does not exist is -.
+ *
+ * The statistics come from the verifier log, so the loads ask for log
+ * level bit 4 (statistics only) when the program has no log of its own;
+ * nothing else changes, and nothing at all unless the variable is set.
+ */
+#define EPASS_TIMING_ATT	16
+
+struct epass_timing_att {
+	char kind;
+	int err;
+	__u64 wall_us;
+	__s64 verifier_us;
+	__s64 processed;
+};
+
+struct epass_timing {
+	bool on;
+	char ehook;
+	__u64 t0;
+	__s64 compile_us;
+	__u32 insns_in, insns_out;
+	int loads;
+	__s64 verified_insns;
+	char final;
+	char stats_buf[8192];
+	struct epass_timing_att att[EPASS_TIMING_ATT];
+};
+
+static __u64 epass_now_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (__u64)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+}
+
+static void epass_timing_init(struct epass_timing *tm)
+{
+	const char *v = getenv("LIBBPF_EPASS_TIMING");
+
+	tm->on = v && strcmp(v, "1") == 0;
+	if (!tm->on)
+		return;
+	memset(tm, 0, sizeof(*tm));
+	tm->on = true;
+	tm->ehook = '0';
+	tm->compile_us = -1;
+	tm->verified_insns = -1;
+	tm->final = '-';
+	tm->t0 = epass_now_us();
+}
+
+/* The number that follows the last "key" in the last 4 KiB of the log, or -1. */
+static __s64 epass_log_stat(const char *log, size_t size, const char *key)
+{
+	size_t len = log ? strnlen(log, size) : 0, klen = strlen(key);
+	const char *p, *end;
+
+	if (len < klen)
+		return -1;
+	p = log + (len > 4096 ? len - 4096 : 0);
+	end = log + len - klen;
+	for (; end >= p; end--) {
+		if (memcmp(end, key, klen) == 0 && end[klen] >= '0' && end[klen] <= '9')
+			return strtoll(end + klen, NULL, 10);
+	}
+	return -1;
+}
+
+static void epass_timing_note(struct epass_timing *tm, char kind, __u64 wall_us,
+			      int err, const char *log, size_t log_size)
+{
+	if (tm->loads < EPASS_TIMING_ATT) {
+		struct epass_timing_att *a = &tm->att[tm->loads];
+
+		a->kind = kind;
+		a->err = err;
+		a->wall_us = wall_us;
+		a->verifier_us = epass_log_stat(log, log_size, "verification time ");
+		a->processed = epass_log_stat(log, log_size, "processed ");
+	}
+	tm->loads++;
+}
+
+static void epass_timing_print(const struct bpf_object *obj, const struct bpf_program *prog,
+			       const struct epass_timing *tm, int ret)
+{
+	char att[EPASS_TIMING_ATT * 48 + 1];
+	size_t off = 0;
+	__u64 load_us = 0;
+	__s64 ver = -1;
+	int i, n = tm->loads < EPASS_TIMING_ATT ? tm->loads : EPASS_TIMING_ATT;
+	const char *oname = strrchr(obj->path, '/');
+
+	oname = oname ? oname + 1 : obj->path;
+	att[0] = '\0';
+	for (i = 0; i < n; i++) {
+		const struct epass_timing_att *a = &tm->att[i];
+
+		load_us += a->wall_us;
+		if (a->verifier_us >= 0)
+			ver = (ver < 0 ? 0 : ver) + a->verifier_us;
+		off += snprintf(att + off, sizeof(att) - off, "%s%c:%llu:%d:%lld:%lld",
+				i ? "," : "", a->kind, (unsigned long long)a->wall_us, a->err,
+				(long long)a->verifier_us, (long long)a->processed);
+	}
+	if (!n)
+		strcpy(att, "-");
+	fprintf(stderr,
+		"epass-timing: obj=%s prog=%s epass=%c compile_us=%lld insns_in=%u insns_out=%u loads=%d ok=%d err=%d final=%c load_us=%llu verified_insns=%lld verifier_us=%lld total_us=%llu att=%s\n",
+		oname, prog->name, tm->ehook, (long long)tm->compile_us, tm->insns_in, tm->insns_out,
+		tm->loads, ret >= 0 ? 1 : 0, ret >= 0 ? 0 : -ret, tm->final,
+		(unsigned long long)load_us, (long long)tm->verified_insns, (long long)ver,
+		(unsigned long long)(epass_now_us() - tm->t0), att);
+}
+
 static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog,
 				struct bpf_insn *insns, int insns_cnt,
 				const char *license, __u32 kern_version, int *prog_fd)
@@ -8881,6 +9019,8 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	char *log_buf = NULL, *tmp;
 	bool own_log_buf = true;
 	__u32 log_level = prog->log_level;
+	struct epass_timing tm;
+	__u64 t_load = 0;
 	int ret, err;
 
 	/* Be more helpful by rejecting programs that can't be validated early
@@ -8908,6 +9048,10 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 
 	if (!insns || !insns_cnt)
 		return -EINVAL;
+
+	epass_timing_init(&tm);
+	if (tm.on)
+		tm.insns_in = tm.insns_out = insns_cnt;
 
 	if (kernel_supports(obj, FEAT_PROG_NAME))
 		prog_name = prog->name;
@@ -9023,6 +9167,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		load_attr.epass_gopt = getenv("LIBBPF_EPASS_GOPT");
 		load_attr.epass_popt = epass_popt_for(prog);
 		pr_info("prog '%s': requesting in-kernel ePass\n", prog->name);
+		tm.ehook = 'k';
 		is_original = true;
 	} else if ((enable_epass && strcmp(enable_epass, "1") == 0) || epass_arena) {
 		const char *gopt = getenv("LIBBPF_EPASS_GOPT");
@@ -9051,8 +9196,13 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		};
 		struct epass_output out;
 		int rc;
+		__u64 t_compile = 0;
 
+		tm.ehook = '1';
+		tm.insns_in = insns_cnt;
 		pr_info("Running ePass on program '%s'\n", prog->name);
+		if (tm.on)
+			t_compile = epass_now_us();
 		{
 			struct epass_facts facts = {
 				.ctx = obj,
@@ -9064,6 +9214,10 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 				.kfunc_role = epass_hook_kfunc_role,
 			};
 			rc = epass_compile(epass_default_host(), &facts, NULL, &in, &out);
+		}
+		if (tm.on) {
+			tm.compile_us = epass_now_us() - t_compile;
+			tm.insns_out = rc == 0 ? out.insn_cnt : insns_cnt;
 		}
 		free(fstarts);
 		epass_dump(obj, prog, insns, insns_cnt, rc, &out);
@@ -9177,8 +9331,37 @@ retry_load:
 		load_attr.hint_info_rec_size = 0;
 	}
 
+	if (tm.on) {
+		/* statistics line of the verifier: log level bit 4; a program
+		 * without a log of its own gets a private buffer for it
+		 */
+		load_attr.log_level |= 4;
+		if (!log_level) {
+			tm.stats_buf[0] = '\0';
+			load_attr.log_buf = tm.stats_buf;
+			load_attr.log_size = sizeof(tm.stats_buf);
+		}
+		t_load = epass_now_us();
+	}
 	ret = bpf_prog_load(prog->type, prog_name, license, insns, insns_cnt, &load_attr);
+	if (tm.on) {
+		int saved_errno = errno;
+
+		epass_timing_note(&tm, tm.ehook == 'k' ? 'k' : is_original ? 'o' : 'e',
+				  epass_now_us() - t_load, ret >= 0 ? 0 : -ret,
+				  load_attr.log_buf, load_attr.log_size);
+		errno = saved_errno;
+	}
 	if (ret >= 0) {
+		if (tm.on) {
+			struct bpf_prog_info info;
+			__u32 info_len = sizeof(info);
+
+			tm.final = tm.ehook == 'k' ? 'k' : is_original ? 'o' : 'e';
+			memset(&info, 0, sizeof(info));
+			if (!bpf_prog_get_info_by_fd(ret, &info, &info_len))
+				tm.verified_insns = info.verified_insns;
+		}
 		if (load_attr.hint_info_cnt)
 			pr_debug("prog '%s': loaded with %u verifier hints\n", prog->name,
 				 load_attr.hint_info_cnt);
@@ -9268,6 +9451,8 @@ out:
 	free(epass_line_info);
 	if (own_log_buf)
 		free(log_buf);
+	if (tm.on)
+		epass_timing_print(obj, prog, &tm, ret);
 	return ret;
 }
 
