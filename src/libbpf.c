@@ -8533,6 +8533,38 @@ static int epass_hook_kfunc_role(void *ctx, epass_s32 btf_id, epass_s16 fd_idx,
 	return 0;
 }
 
+/* ePass facts: the value size of the map an ld_imm64 names (by fd, after
+ * relocation), for pointer_check(map). Only for map types whose lookup
+ * returns a pointer to the value (a sockmap lookup returns a socket, a
+ * map-in-map lookup a map).
+ */
+static int epass_hook_map(void *ctx, epass_u32 imm, epass_u32 *value_size)
+{
+	struct bpf_object *obj = ctx;
+	struct bpf_map *map;
+
+	if (!obj)
+		return 1;
+	bpf_object__for_each_map(map, obj) {
+		if (map->fd < 0 || (epass_u32)map->fd != imm)
+			continue;
+		switch (map->def.type) {
+		case BPF_MAP_TYPE_HASH:
+		case BPF_MAP_TYPE_ARRAY:
+		case BPF_MAP_TYPE_PERCPU_HASH:
+		case BPF_MAP_TYPE_PERCPU_ARRAY:
+		case BPF_MAP_TYPE_LRU_HASH:
+		case BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		case BPF_MAP_TYPE_LPM_TRIE:
+			*value_size = map->def.value_size;
+			return 0;
+		default:
+			return 1;
+		}
+	}
+	return 1;
+}
+
 static int epass_remap_recs(const void *recs, __u32 cnt, __u32 rec_size,
 			    const struct epass_output *out, void **res, __u32 *res_cnt)
 {
@@ -9241,6 +9273,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 				.kfunc = epass_hook_kfunc,
 				.kfunc_role = epass_hook_kfunc_role,
 				.expected_attach_type = prog->expected_attach_type,
+				.map = epass_hook_map,
 			};
 			rc = epass_compile(epass_default_host(), &facts, NULL, &in, &out);
 		}
