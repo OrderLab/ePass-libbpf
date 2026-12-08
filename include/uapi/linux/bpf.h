@@ -1684,6 +1684,16 @@ union bpf_attr {
 		__aligned_u64	epass_popt;
 		__u32		epass_gopt_len;
 		__u32		epass_popt_len;
+		/* Verifier hints (CONFIG_BPF_HINTS): hint_info_cnt records
+		 * of hint_info_rec_size bytes (struct bpf_hint_info).
+		 * A hint is advice that the verifier checks before it uses
+		 * it: a wrong hint can make a load fail or take longer, but
+		 * cannot make the verifier accept a program it would
+		 * otherwise reject as unsafe. Needs CAP_BPF.
+		 */
+		__aligned_u64	hint_info;
+		__u32		hint_info_cnt;
+		__u32		hint_info_rec_size;
 	};
 
 	struct { /* anonymous struct used by BPF_OBJ_* commands */
@@ -7508,6 +7518,46 @@ struct bpf_line_info {
 	__u32	file_name_off;
 	__u32	line_off;
 	__u32	line_col;
+};
+
+/* BPF_PROG_LOAD hint_info record. GENERALIZE: when the verifier reaches
+ * insn_off, a SCALAR register (loc_kind REG, loc = regno 0-9) or 8-byte
+ * spilled scalar (loc_kind STACK, loc = fp offset) of the current frame
+ * whose abstract value lies within [umin, umax] and [smin, smax] is
+ * replaced by an unknown scalar in that range (for a PTR_TO_MAP_VALUE
+ * register the variable offset is replaced, type and map are kept).
+ * Otherwise the hint is ignored.
+ *
+ * CONTRACT_PRE (insn_off = first insn of a global subprog, loc = argument
+ * register 1-5) must hold at every call of that function (a violation
+ * rejects the program) and is assumed on entry of the function.
+ * CONTRACT_POST (same insn_off, loc 0) must hold for r0 at every exit of
+ * the function (a violation rejects the program) and is assumed after calls.
+ *
+ * insn_off indexes the instructions as loaded. If ePass rewrites the
+ * program, GENERALIZE records are dropped and contracts move to the new
+ * start of their function (dropped with a function ePass leaves out).
+ */
+enum {
+	BPF_HINT_GENERALIZE	= 1,
+	BPF_HINT_CONTRACT_PRE	= 2,
+	BPF_HINT_CONTRACT_POST	= 3,
+};
+
+enum {
+	BPF_HINT_LOC_REG	= 0,
+	BPF_HINT_LOC_STACK	= 1,
+};
+
+struct bpf_hint_info {
+	__u32	insn_off;
+	__u8	kind;
+	__u8	loc_kind;
+	__s16	loc;
+	__u64	umin;
+	__u64	umax;
+	__s64	smin;
+	__s64	smax;
 };
 
 struct bpf_spin_lock {

@@ -117,9 +117,15 @@ struct bpf_prog_load_opts {
 	 */
 	const char *epass_gopt;
 	const char *epass_popt;
+	/* Verifier hints (kernels with CONFIG_BPF_HINTS): hint_info_cnt
+	 * records of hint_info_rec_size bytes (struct bpf_hint_info).
+	 */
+	const void *hint_info;
+	__u32 hint_info_cnt;
+	__u32 hint_info_rec_size;
 	size_t :0;
 };
-#define bpf_prog_load_opts__last_field epass_popt
+#define bpf_prog_load_opts__last_field hint_info_rec_size
 
 LIBBPF_API int bpf_prog_load(enum bpf_prog_type prog_type,
 			     const char *prog_name, const char *license,
